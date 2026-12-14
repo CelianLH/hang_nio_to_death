@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 /// A local, editable scenario, not a vehicle specification or a measured tire model.
-/// Only `vehicle` crosses the network boundary.
+/// Vehicle and driver parameters stay local during departure forecasts.
 struct PowerForecastVehicleSettings: Codable, Equatable, Sendable {
     struct Scope: Hashable, Sendable {
         private static let prefix = "departure.vehicle.v1"
@@ -69,6 +69,12 @@ struct PowerForecastVehicleSettings: Codable, Equatable, Sendable {
     var roof = Roof.none
     var extraCdA = 0.0
     var climateMode = Climate.auto
+    // Optional storage lets pre-style profiles load without discarding edits.
+    private var savedDrivingStyle: DeparturePhysics.DrivingStyle?
+    var drivingStyle: DeparturePhysics.DrivingStyle {
+        get { savedDrivingStyle ?? .daily }
+        set { savedDrivingStyle = newValue == .daily ? nil : newValue }
+    }
     var heatBelowC = 10
     var coolAboveC = 20
     var rollingCoefficient = 0.010
@@ -84,6 +90,7 @@ struct PowerForecastVehicleSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case vehicleName, tireLabel, massKg, passengersKg, luggageKg, roof, extraCdA
         case climateMode, heatBelowC, coolAboveC, rollingCoefficient, cdAreaM2
+        case savedDrivingStyle = "drivingStyle"
         case driveEfficiency, regenEfficiency, maxAcceptedRegenKW, baseAuxKW
     }
 
@@ -93,6 +100,7 @@ struct PowerForecastVehicleSettings: Codable, Equatable, Sendable {
         var labels = [vehicleName.isEmpty ? "通用示例" : vehicleName,
                       "载重 \(Self.format(payloadKg)) kg"]
         if roof != .none { labels.append(roof.label) }
+        labels.append(drivingStyle.label + "驾驶")
         labels.append("空调" + climateMode.label)
         return labels.joined(separator: " · ")
     }
@@ -225,6 +233,7 @@ struct PowerForecastVehicleSettingsView: View {
         NavigationStack {
             Form {
                 vehicleSection
+                drivingSection
                 loadSection
                 climateSection
                 advancedSection
@@ -282,6 +291,22 @@ struct PowerForecastVehicleSettingsView: View {
             Text("车辆")
         } footer: {
             Text("车型和轮胎只作本机备注。默认参数是通用示例，并非原厂数据。请按车辆资料填写不含人员和行李的整备质量。")
+        }
+    }
+
+    private var drivingSection: some View {
+        Section {
+            Picker("驾驶风格", selection: $draft.drivingStyle) {
+                ForEach(DeparturePhysics.DrivingStyle.allCases, id: \.self) { style in
+                    Text(style.label).tag(style)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("route.forecast.vehicle.style")
+        } header: {
+            Text("驾驶风格")
+        } footer: {
+            Text("仅保存在本机。路段有可靠的行车时间和红绿灯数据时，按驾驶风格估算启停耗电。")
         }
     }
 

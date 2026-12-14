@@ -5,6 +5,23 @@ import Testing
 struct PowerForecastVehicleSettingsTests {
     private typealias Settings = PowerForecastVehicleSettings
 
+    @Test func existingProfilesKeepTheirValuesAndDefaultToDaily() throws {
+        var profile = Settings()
+        profile.massKg = 2380
+        let legacy = try JSONEncoder().encode(profile)
+        #expect(!String(decoding: legacy, as: UTF8.self).contains("drivingStyle"))
+        let restored = try JSONDecoder().decode(Settings.self, from: legacy)
+        #expect(restored.massKg == 2380)
+        #expect(restored.drivingStyle == .daily)
+        for style in DeparturePhysics.DrivingStyle.allCases {
+            profile.drivingStyle = style
+            let saved = try JSONEncoder().encode(profile)
+            let copy = try JSONDecoder().decode(Settings.self, from: saved)
+            #expect(copy.drivingStyle == style)
+            #expect(copy.vehicle == restored.vehicle)
+        }
+    }
+
     @Test func exampleMatchesTheForecastContract() {
         let settings = Settings()
         #expect(settings.validationIssue == nil)

@@ -6,6 +6,7 @@ import SwiftUI
 struct PowerForecastEntry: View {
     let plan: PlannedRouteOption
     let planRequestID: String?
+    let planToken: String?
     @ObservedObject var viewModel: VehicleViewModel
     @State private var presented = false
 
@@ -37,11 +38,12 @@ struct PowerForecastEntry: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier("route.forecast.open")
         .sheet(isPresented: $presented) {
-            PowerForecastSheet(plan: plan, scope: scope, fetch: viewModel.fetchPowerForecast)
+            PowerForecastSheet(plan: plan, token: planToken, scope: scope, fetch: viewModel.fetchDepartureRouteFeatures)
                 .id(scope)
         }
         .onChange(of: plan) { presented = false }
         .onChange(of: planRequestID) { presented = false }
+        .onChange(of: planToken) { presented = false }
         .onChange(of: scope) { presented = false }
         .onChange(of: viewModel.monitorConfigurationRevision) { presented = false }
     }
@@ -64,38 +66,75 @@ struct PowerForecastRequestGate {
     func accepts(_ id: UUID) -> Bool { current == id }
 }
 
-enum PowerForecastSamples {
-    private static func eligible(_ poi: SendRoutePoiInput) -> Bool {
-        guard (-90...90).contains(poi.latitude), (-180...180).contains(poi.longitude),
-              poi.latitude != 0 || poi.longitude != 0 else { return false }
-        switch poi.stationType {
-        case .orig, .origCandidate, .waypoint, .waypointCandidate, .dest, .destCandidate: return true
-        default: return false
-        }
+/// A plan token authorizes reading features for a particular planned route.
+/// No vehicle settings, driving style, manual temperature or coordinates are
+/// encoded in that request. A legacy plan can still be evaluated offline.
+struct DeparturePreview: Equatable, Sendable {
+    typealias Fetch = @MainActor (DepartureRouteFeaturesRequest) async throws -> DepartureRouteFeatures
+
+    let estimate: DeparturePhysics.Estimate
+    let geometrySource: String
+    let notice: String?
+
+    static func canLoad(plan: PlannedRouteOption, token: String?) -> Bool {
+        guard let routeID = plan.routeID, let token, plan.energyInput?.isUsable == true else { return false }
+        return !routeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    static func available(in plan: PlannedRouteOption) -> Bool {
-        plan.energyInput?.isUsable == true && plan.poiList.contains(where: eligible)
-    }
-
-    /// Never derive a waypoint or start location from a straight line, current
-    /// GPS, or the vehicle dashboard. A real waypoint's time is approximate.
-    static func make(plan: PlannedRouteOption, enabled: Bool) -> [PowerForecastWeatherPoint] {
-        guard enabled, let input = plan.energyInput, input.isUsable else { return [] }
-        let seconds = input.durationS
-        let points = plan.poiList.filter(eligible)
-        let origin = points.first { $0.stationType == .orig || $0.stationType == .origCandidate }
-        let stops = points.filter { $0.stationType == .waypoint || $0.stationType == .waypointCandidate }
-        let destination = points.last { $0.stationType == .dest || $0.stationType == .destCandidate }
-        let middle = stops.isEmpty ? nil : stops[stops.count / 2]
-        let samples: [(SendRoutePoiInput?, Double)] = [(origin, 0), (middle, seconds / 2), (destination, seconds)]
-        return samples.compactMap { poi, offset in
-            guard let poi else { return nil }
-            return PowerForecastWeatherPoint(
-                latitude: (poi.latitude * 10).rounded() / 10,
-                longitude: (poi.longitude * 10).rounded() / 10,
-                offsetS: Int(offset.rounded())
+    @MainActor static func calculate(
+        plan: PlannedRouteOption, token: String?, departure: Date, nonce: UUID,
+        settings: PowerForecastVehicleSettings, manualTemperatureC: Double?,
+        weather: Bool, terrain: Bool, fetch: Fetch
+    ) async throws -> Self {
+        try Task.checkCancellation()
+        guard let input = plan.energyInput, input.isUsable else { throw PowerForecastError.missingRouteInput }
+        func summary(_ notice: String) throws -> Self {
+            let local = DeparturePhysics.Plan(
+                departureAt: departure, distanceM: input.distanceM, durationS: input.durationS,
+                manualTemperatureC: manualTemperatureC
             )
+            let estimate = try DeparturePhysics.predict(plan: local, vehicle: settings.vehicle, style: settings.drivingStyle)
+            return Self(estimate: estimate, geometrySource: "nio_summary", notice: notice)
+        }
+
+        guard canLoad(plan: plan, token: token), let token, let routeID = plan.routeID else {
+            return try summary("本次规划没有分段数据，仅按蔚来路线摘要估算。")
+        }
+        let online = weather && settings.climateMode != .off && manualTemperatureC == nil
+        do {
+            let request = try DepartureRouteFeaturesRequest(
+                planToken: token, routeID: routeID, departureAt: departure,
+                fetchWeather: online, fetchTerrain: terrain, requestID: nonce.uuidString
+            )
+            let features = try await fetch(request)
+            try Task.checkCancellation()
+            let estimate = try DeparturePhysics.predict(
+                features: features, for: request, selectedPlan: plan, selectedPlanToken: token,
+                vehicle: settings.vehicle, style: settings.drivingStyle,
+                manualTemperatureC: manualTemperatureC, useForecastWeather: online, useTerrain: terrain
+            )
+            let source = features.segments.isEmpty ? "nio_summary" : features.geometrySource
+            return Self(estimate: estimate, geometrySource: source, notice: nil)
+        } catch {
+            if Task.isCancelled || error.isTaskCancellation { throw CancellationError() }
+            if let backend = error as? BackendClientError, backend == .configurationChanged || backend == .vehicleMismatch {
+                throw backend
+            }
+            // Never display server text containing tokens, and never fall back to
+            // the remote energy-preview endpoint. Only locally trusted totals.
+            let message: String
+            switch error {
+            case PowerForecastError.unsupported, PowerForecastError.disabled:
+                message = "路线详情暂不可用或已过期，已按摘要估算。可返回重新规划。"
+            case let error as URLError where error.code == .notConnectedToInternet:
+                message = "当前离线，已按路线摘要估算。"
+            case BackendClientError.unauthorized:
+                message = "路线服务未通过认证，已按摘要估算。"
+            default:
+                message = "未取得可核对的路线详情，已按摘要估算。"
+            }
+            return try summary(message)
         }
     }
 }
@@ -106,12 +145,13 @@ struct PowerForecastSheet: View {
         case idle
         case loading
         case failed(String)
-        case received(PowerForecastResponse, departure: Date)
+        case received(DeparturePreview, departure: Date)
     }
 
     let plan: PlannedRouteOption
+    let token: String?
     let scope: PowerForecastVehicleSettings.Scope
-    let fetch: @MainActor (PowerForecastRequest) async throws -> PowerForecastResponse
+    let fetch: DeparturePreview.Fetch
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -122,14 +162,16 @@ struct PowerForecastSheet: View {
     @State private var leaveNow = true
     @State private var departure = Date().addingTimeInterval(3_600)
     @State private var weather = Weather.unknown
+    @State private var terrain = false
     @State private var degrees = ""
     @State private var state = StateOfEstimate.idle
     @State private var gate = PowerForecastRequestGate()
     @State private var task: Task<Void, Never>?
     @State private var expiresAt: Date?
 
-    init(plan: PlannedRouteOption, scope: PowerForecastVehicleSettings.Scope,
-         fetch: @escaping @MainActor (PowerForecastRequest) async throws -> PowerForecastResponse) {
+    init(plan: PlannedRouteOption, token: String?, scope: PowerForecastVehicleSettings.Scope,
+         fetch: @escaping DeparturePreview.Fetch) {
+        self.token = token
         self.plan = plan
         self.scope = scope
         self.fetch = fetch
@@ -145,9 +187,9 @@ struct PowerForecastSheet: View {
         return value
     }
 
-    private var canFetchWeather: Bool {
-        settings.climateMode != .off && PowerForecastSamples.available(in: plan)
-    }
+    private var hasFeatures: Bool { DeparturePreview.canLoad(plan: plan, token: token) }
+
+    private var canFetchWeather: Bool { settings.climateMode != .off && hasFeatures }
 
     private var loading: Bool {
         if case .loading = state { return true }
@@ -192,6 +234,7 @@ struct PowerForecastSheet: View {
                 PowerForecastVehicleSettingsView(settings: changing($settings), scope: scope)
             }
             .onChange(of: plan) { invalidate() }
+            .onChange(of: token) { invalidate() }
             .onChange(of: settings.climateMode) {
                 if weather == .forecast && !canFetchWeather { weather = .unknown }
             }
@@ -230,7 +273,7 @@ struct PowerForecastSheet: View {
             Divider()
             switch state {
             case .idle:
-                Text("按蔚来规划的里程和行车时长估算，不含停车补能时间。")
+                Text(hasFeatures ? "点击预估后获取路线详情，由本机计算。车辆设置和驾驶风格不上传。" : "当前路线仅支持在本机按里程和行车时长估算，不含停车补能时间。")
                     .font(.subheadline).foregroundStyle(.secondary)
             case .loading:
                 ProgressView("正在预估耗电…").progressViewStyle(.circular)
@@ -239,7 +282,8 @@ struct PowerForecastSheet: View {
                     .font(.subheadline).foregroundStyle(AppPalette.amber)
                     .accessibilityFocused($resultFocused)
             case .received(let response, let date):
-                PowerForecastResult(response: response, departure: date, requestedWeather: weather == .forecast)
+                PowerForecastResult(preview: response, departure: date, style: settings.drivingStyle,
+                                    requestedWeather: weather == .forecast, requestedTerrain: terrain)
                     .accessibilityFocused($resultFocused)
             }
         }
@@ -280,12 +324,21 @@ struct PowerForecastSheet: View {
                         .font(.caption).foregroundStyle(AppPalette.amber)
                 }
             } else if weather == .forecast {
-                Text("点「预估耗电」即同意后台将起点、途经点或终点的粗略位置（最多 3 处，精度 0.1°）和预计时间发给 Open-Meteo 查询气温。途经点按行车时间过半估算。")
+                Text("点「预估耗电」即同意后台把沿途最多 3 处粗略位置（精度 0.1°）和预计时间发给 Open-Meteo 查询气温。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if settings.climateMode == .off {
                 Text("空调已关闭，不联网查天气。").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text(canFetchWeather ? "不向天气服务发送坐标。气温未知时只给出耗电区间。" : "路线缺少可用坐标。可以手动输入气温。")
+                Text(canFetchWeather ? "不向天气服务发送坐标。气温未知时只给出耗电区间。" : "当前路线无法查询预报，可手动输入气温。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if hasFeatures {
+                Divider()
+                Toggle("查询沿途地形", isOn: changing($terrain))
+                    .accessibilityIdentifier("route.forecast.terrain")
+                Text(terrain
+                     ? "点「预估耗电」即同意后台向 AWS 请求沿途所需的 Copernicus 高程图块。数据源可见大致区域与服务端 IP，不发送坐标列表。"
+                     : "默认不向地形服务请求图块。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -369,37 +422,45 @@ struct PowerForecastSheet: View {
         let nonce = gate.begin()
         state = .loading
         expiresAt = leaveNow ? now.addingTimeInterval(600) : start
-        do {
-            let request = try PowerForecastRequest(
-                requestID: nonce.uuidString, departureAt: start, plan: plan, vehicle: settings.vehicle,
-                temperatureC: temperature, fetchWeather: online,
-                points: PowerForecastSamples.make(plan: plan, enabled: online)
-            )
-            task = Task { @MainActor in
-                do {
-                    try Task.checkCancellation()
-                    let result = try await fetch(request)
-                    guard !Task.isCancelled, gate.accepts(nonce) else { return }
-                    state = .received(result, departure: start)
-                    task = nil
-                    expireIfNeeded()
-                } catch {
-                    guard !Task.isCancelled, gate.accepts(nonce) else { return }
-                    invalidate()
-                    state = .failed(error.localizedDescription)
+        let profile = settings
+        let manual = temperature
+        let useTerrain = terrain && hasFeatures
+        task = Task { @MainActor in
+            do {
+                let preview = try await DeparturePreview.calculate(
+                    plan: plan, token: token, departure: start, nonce: nonce, settings: profile,
+                    manualTemperatureC: manual, weather: online, terrain: useTerrain, fetch: fetch
+                )
+                guard !Task.isCancelled, gate.accepts(nonce) else { return }
+                state = .received(preview, departure: start)
+                task = nil
+                expireIfNeeded()
+            } catch {
+                guard !Task.isCancelled, gate.accepts(nonce) else { return }
+                invalidate()
+                if !error.isTaskCancellation {
+                    state = .failed((error as? LocalizedError)?.errorDescription ?? "请核对路线和车辆参数后重试。")
                 }
             }
-        } catch {
-            invalidate()
-            state = .failed(error.localizedDescription)
         }
     }
 }
 
 private struct PowerForecastResult: View {
-    let response: PowerForecastResponse
+    let preview: DeparturePreview
     let departure: Date
+    let style: DeparturePhysics.DrivingStyle
     let requestedWeather: Bool
+    let requestedTerrain: Bool
+
+    private var response: DeparturePhysics.Estimate { preview.estimate }
+    private var routeLabel: String {
+        switch preview.geometrySource {
+        case "nio_steps_wgs84": return "蔚来分段 · 含路线坐标"
+        case "nio_steps": return "蔚来分段 · 无可靠坐标"
+        default: return "蔚来路线摘要 · 无分段"
+        }
+    }
 
     private func number(_ value: Double) -> String {
         value.formatted(.number.precision(.fractionLength(abs(value) < 1 && value != 0 ? 2 : 1)))
@@ -411,16 +472,17 @@ private struct PowerForecastResult: View {
         return "路线信息不足，请重新规划或换一条路线。"
     }
 
-    private var missing: String {
-        let names = [
-            "road_geometry": "路段详情", "road_speed_limits": "限速", "elevation": "坡度",
-            "traffic_lights": "红绿灯", "temperature": "气温", "wind": "风速"
-        ]
-        return response.missingInputs.compactMap { names[$0] }.joined(separator: "、")
+    private func coverage(_ share: Double) -> String {
+        guard share > 0 else { return "未知" }
+        if share >= 1 { return "全程" }
+        return "约 " + share.formatted(.percent.precision(.fractionLength(0)))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let notice = preview.notice {
+                Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(AppPalette.amber)
+            }
             if response.status == .scenarioEstimate, let low = response.lowKWh, let high = response.highKWh {
                 if let estimate = response.estimateKWh {
                     Text("约 \(number(estimate)) kWh")
@@ -428,17 +490,29 @@ private struct PowerForecastResult: View {
                     Text("情景区间 \(number(low))–\(number(high)) kWh").font(.subheadline)
                 } else {
                     Text("\(number(low))–\(number(high)) kWh").font(.title.bold()).monospacedDigit()
-                    Text("气温未知，空调耗电只能按区间估算。")
+                    Text("气温数据不全，空调耗电只能按区间估算。")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
-                Text("\(departure.formatted(date: .abbreviated, time: .shortened)) 出发 · \(response.routeSource == "nio_summary" ? "蔚来路线摘要" : "分段路线")")
+                Text("\(departure.formatted(date: .abbreviated, time: .shortened)) 出发 · \(routeLabel)")
                     .font(.caption).foregroundStyle(.secondary)
-                weatherLine
-                if !missing.isEmpty {
-                    Text("缺少：\(missing)").font(.caption).foregroundStyle(.secondary)
+                if response.estimatedSegmentTimes {
+                    Text("分段用时按路线总时长分配，并非实际车速。").font(.caption).foregroundStyle(.secondary)
                 }
-                Text(response.calibrated ? "情景范围仅供参考，补能请以车机提示为准。" : "未经实车校准。区间仅供参考，补能请以车机提示为准。")
+                weatherLine
+                terrainLine
+                Text(response.styleApplicable ? "\(style.label)驾驶 · 用于路口启停估算" : "缺少可用的启停信息，驾驶风格未参与计算。")
                     .font(.caption).foregroundStyle(.secondary)
+                Text("本机物理估算，未经实车校准。补能请以车机提示为准。")
+                    .font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("路段数据覆盖") {
+                    LabeledContent("规划用时", value: coverage(response.coverage.plannedTiming))
+                    LabeledContent("限速", value: coverage(response.coverage.speedLimits))
+                    LabeledContent("红绿灯信息", value: coverage(response.coverage.signals))
+                    LabeledContent("地形", value: coverage(response.coverage.elevation))
+                    LabeledContent("沿途风速", value: coverage(response.coverage.wind))
+                    Text("按有数据的路段里程占比计算。未知不代表为零。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.font(.subheadline)
                 if let parts = response.breakdown {
                     DisclosureGroup("耗电分项") {
                         component("轮胎滚阻", parts.rollingKWh)
@@ -463,18 +537,29 @@ private struct PowerForecastResult: View {
     }
 
     @ViewBuilder private var weatherLine: some View {
-        if let temperature = response.temperatureC {
-            if response.weatherSource == "open_meteo" {
-                let time = response.weatherFetchedAt.map { " · \($0.formatted(date: .abbreviated, time: .shortened)) 获取" } ?? ""
-                Link("预报 \(number(temperature)) °C · Open-Meteo\(time)", destination: URL(string: "https://open-meteo.com/")!)
-                    .font(.caption)
-            } else {
-                Text("\(response.weatherSource == "manual" ? "手动输入" : "路段气温") \(number(temperature)) °C")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+        if response.temperatureSource == .manual, let temperature = response.temperatureC {
+            Text("手动输入 \(number(temperature)) °C").font(.caption).foregroundStyle(.secondary)
+        } else if response.temperatureSource == .forecast {
+            let value = response.temperatureC.map { "\(number($0)) °C" } ?? "部分时段"
+            Link("沿途采样预报 · \(value) · Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+                .font(.caption)
         } else if requestedWeather {
-            Label("未获取到预报，可改为手动输入。", systemImage: "cloud.slash")
+            Label("未获取到有效气温，可改为手动输入。", systemImage: "cloud.slash")
                 .font(.caption).foregroundStyle(AppPalette.amber)
+        }
+    }
+
+    @ViewBuilder private var terrainLine: some View {
+        if response.coverage.elevation > 0 {
+            Link("地形：Copernicus DEM GLO-30 · \(coverage(response.coverage.elevation))",
+                 destination: URL(string: "https://copernicus-dem-30m.s3.amazonaws.com/readme.html")!)
+                .font(.caption)
+            Text("约 30 米分辨率的地表高程，可能与桥面、隧道不同。")
+                .font(.caption).foregroundStyle(.secondary)
+        } else if requestedTerrain {
+            Text("地形数据不可用，未计入坡度。").font(.caption).foregroundStyle(AppPalette.amber)
+        } else {
+            Text("未查询地形，未计入坡度。").font(.caption).foregroundStyle(.secondary)
         }
     }
 }

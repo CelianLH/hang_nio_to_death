@@ -36,6 +36,37 @@ pub async fn fetch_weather(request: &ForecastRequest) -> Option<WeatherEstimate>
     })
 }
 
+/// Reuse the exact same transport and policy as the scenario API, but
+/// preserve each sample's time/position instead of averaging along the route.
+pub(crate) async fn route_temperatures(
+    weather: &WeatherRequest,
+    departure: i64,
+) -> Option<Vec<(DateTime<Utc>, f64)>> {
+    let enabled = std::env::var("NIO_DEPARTURE_WEATHER_ENABLED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let samples = prepare(weather, enabled, departure, Utc::now().timestamp())?;
+    nearest_hourly(samples, download).await
+}
+
+async fn nearest_hourly<F: Future<Output = Option<Vec<u8>>>>(
+    mut samples: Vec<Sample>,
+    get: impl FnOnce(Url) -> F,
+) -> Option<Vec<(DateTime<Utc>, f64)>> {
+    // V2 exposes the provider's actual hourly validity, not our estimated
+    // passage time. A missing checkpoint fails closed in temperature_at's
+    // exact time lookup. V1 still interpolates at the unrounded instant.
+    for sample in &mut samples {
+        let hour = sample.at.checked_add(HOUR / 2)?.div_euclid(HOUR);
+        sample.at = hour.checked_mul(HOUR)?;
+    }
+    let temps = grid_temperatures(&samples, get).await?;
+    samples
+        .iter()
+        .zip(temps)
+        .map(|(sample, temp)| Some((DateTime::from_timestamp(sample.at, 0)?, temp)))
+        .collect()
+}
+
 struct Sample {
     latitude: f64,
     longitude: f64,
@@ -80,6 +111,14 @@ async fn sample_temperature<F: Future<Output = Option<Vec<u8>>>>(
     samples: &[Sample],
     get: impl FnOnce(Url) -> F,
 ) -> Option<f64> {
+    let temperatures = grid_temperatures(samples, get).await?;
+    Some(temperatures.iter().sum::<f64>() / temperatures.len() as f64)
+}
+
+async fn grid_temperatures<F: Future<Output = Option<Vec<u8>>>>(
+    samples: &[Sample],
+    get: impl FnOnce(Url) -> F,
+) -> Option<Vec<f64>> {
     // A single batched request; the last day provides the next hour for
     // interpolation at the very end of the supported seven UTC calendar days.
     let mut url = Url::parse("https://api.open-meteo.com/v1/forecast").ok()?;
@@ -108,12 +147,11 @@ async fn sample_temperature<F: Future<Output = Option<Vec<u8>>>>(
     if forecasts.len() != samples.len() || samples.is_empty() {
         return None;
     }
-    // One representative temperature, never a synthetic 0 °C for missing points.
-    let mut sum = 0.0;
-    for (forecast, sample) in forecasts.iter().zip(samples) {
-        sum += forecast.temperature_at(sample)?;
-    }
-    Some(sum / samples.len() as f64)
+    forecasts
+        .iter()
+        .zip(samples)
+        .map(|(forecast, sample)| forecast.temperature_at(sample))
+        .collect()
 }
 
 async fn download(url: Url) -> Option<Vec<u8>> {
@@ -308,6 +346,30 @@ mod tests {
         })
         .await;
         assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    async fn route_validity_is_a_matching_provider_hour_not_the_interpolated_eta() {
+        let fixture = forecast(10.1);
+        for (eta, hour, expected) in [(1799, 0, -6.0), (1800, 3600, 0.0), (6001, 7200, 10.0)] {
+            let samples = prepare(&weather(), true, eta, 0).unwrap();
+            let values = nearest_hourly(samples, |_| async {
+                Some(fixture.to_string().into_bytes())
+            })
+            .await
+            .unwrap();
+            assert_eq!(values.len(), 1);
+            assert_eq!(values[0].0.timestamp(), hour);
+            assert_eq!(values[0].1, expected);
+        }
+        let samples = prepare(&weather(), true, 9500, 0).unwrap();
+        assert!(
+            nearest_hourly(samples, |_| async {
+                Some(fixture.to_string().into_bytes())
+            })
+            .await
+            .is_none()
+        );
     }
 
     #[tokio::test]

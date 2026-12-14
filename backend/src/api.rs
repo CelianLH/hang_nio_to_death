@@ -13,6 +13,7 @@ use crate::{
     analytics::{self, EnergyStats},
     config::{StationConfig, StationTemplateConfig},
     daily_checkin::{self, DailyCheckInError},
+    departure_features::{InputError, InputsRequest, PlanCache},
     events::EventHub,
     live_activity_push::{
         LiveActivityCoordinator, LiveActivityPushStatus, LiveActivitySimulationOutcome,
@@ -35,9 +36,8 @@ use crate::{
     rewards::{AvailableCouponsPage, CheckInOutcome, NioRewardsClient, RewardsError},
     route_estimate::{self, StationCoordinateBasis, StraightLineEnergyEstimate},
     send_route::{
-        ConfirmSendRouteInput, NioSendRouteClient, PlanRouteInput, PlanRouteOutcome,
-        RouteVehicleContext, SendRouteError, SendRouteInput, SendRouteOutcome,
-        SendRouteSwitchOutcome,
+        ConfirmSendRouteInput, NioSendRouteClient, PlanRouteInput, RouteVehicleContext,
+        SendRouteError, SendRouteInput, SendRouteOutcome, SendRouteSwitchOutcome,
     },
     station_search::{
         NioStationSearchClient, StationSearchError, SwapStationSearchItem, SwapStationSearchResult,
@@ -60,6 +60,7 @@ pub struct AppState {
     pub live_activity: Arc<LiveActivityCoordinator>,
     pub poller: Poller,
     pub api_key: Option<Arc<str>>,
+    pub(crate) forecast_plans: Option<Arc<PlanCache>>,
     pub tenant_mode: bool,
     pub poll_interval: Duration,
     pub match_window: Duration,
@@ -441,6 +442,10 @@ pub fn configure(config: &mut web::ServiceConfig) {
         .route(
             "/api/v1/vehicle/route/plan",
             web::post().to(plan_vehicle_route),
+        )
+        .route(
+            "/api/v1/vehicle/route/forecast-inputs",
+            web::post().to(forecast_inputs),
         )
         .route(
             "/api/v1/vehicle/route/energy-preview",
@@ -962,16 +967,67 @@ async fn plan_vehicle_route(
     state: web::Data<AppState>,
     request: HttpRequest,
     input: web::Json<PlanRouteInput>,
-) -> Result<web::Json<PlanRouteOutcome>, ApiError> {
+) -> Result<HttpResponse, ApiError> {
     authorize(&state, &request)?;
     let client = state.send_route().ok_or_else(vehicle_not_configured)?;
     let vehicle_ctx = resolve_route_vehicle_context(&state).await;
-    Ok(web::Json(
-        client
-            .plan_route(input.into_inner(), vehicle_ctx)
-            .await
-            .map_err(send_route_error)?,
-    ))
+    let outcome = client
+        .plan_route(
+            input.into_inner(),
+            vehicle_ctx,
+            state.forecast_plans.as_deref(),
+        )
+        .await
+        .map_err(send_route_error)?;
+    let mut response = HttpResponse::Ok();
+    if outcome.forecast_plan_token.is_some() {
+        response.insert_header(("Cache-Control", "no-store"));
+    }
+    Ok(response.json(outcome))
+}
+
+async fn forecast_inputs(
+    state: web::Data<AppState>,
+    request: HttpRequest,
+    payload: web::Payload,
+) -> Result<HttpResponse, ApiError> {
+    authorize(&state, &request)?;
+    if state.api_key.as_deref().is_none_or(str::is_empty) {
+        return Err(ApiError::unauthorized());
+    }
+    let cache = state.forecast_plans.as_deref().ok_or(ApiError {
+        status: StatusCode::NOT_FOUND,
+        code: "departure_inputs_disabled",
+        message: "departure forecast inputs are disabled".into(),
+    })?;
+    if !request
+        .content_type()
+        .eq_ignore_ascii_case("application/json")
+    {
+        return Err(ApiError::bad_request("expected application/json"));
+    }
+    let bytes = payload
+        .to_bytes_limited(8192)
+        .await
+        .map_err(|_| ApiError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "payload_too_large",
+            message: "forecast inputs exceed 8 KiB".into(),
+        })?
+        .map_err(|_| ApiError::bad_request("invalid forecast inputs"))?;
+    let input: InputsRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad_request("invalid forecast inputs"))?;
+    let result = cache.inputs(input).await.map_err(|e| match e {
+        InputError::Invalid => ApiError::bad_request("invalid forecast inputs"),
+        InputError::Unavailable => ApiError {
+            status: StatusCode::NOT_FOUND,
+            code: "forecast_plan_unavailable",
+            message: "plan is unavailable; plan again".into(),
+        },
+    })?;
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(result))
 }
 
 const FORECAST_BODY_LIMIT: usize = 128 * 1024;
@@ -2101,6 +2157,7 @@ mod tests {
             live_activity: Arc::new(LiveActivityCoordinator::new(store.clone(), None)),
             store,
             api_key: Some(Arc::from(key)),
+            forecast_plans: None,
             tenant_mode: true,
             poll_interval: Duration::from_secs(60),
             match_window: Duration::from_secs(1800),
@@ -2124,6 +2181,102 @@ mod tests {
             mcp_origin: "http://127.0.0.1:1".into(),
             mcp_oauth: None,
         }
+    }
+
+    #[actix_web::test]
+    async fn forecast_inputs_is_authenticated_disabled_by_default_and_tenant_isolated() {
+        use crate::nio_departure_datum::NioDatum;
+        use crate::send_route::PlannedRouteEnergyInput;
+        use serde_json::json;
+        const URL: &str = "/api/v1/vehicle/route/forecast-inputs";
+        let mut state = preview_test_state("key");
+        let cache = Arc::new(PlanCache::new(NioDatum::Unverified, false));
+        let e = PlannedRouteEnergyInput {
+            distance_m: 1200.0,
+            duration_s: 120,
+        };
+        let token = cache
+            .remember([(Some("selected"), Some(&e), &serde_json::Value::Null)].into_iter())
+            .unwrap();
+        state.forecast_plans = Some(cache);
+        let mut alice = preview_test_state("alice-key");
+        alice.forecast_plans = Some(Arc::new(PlanCache::new(NioDatum::Unverified, false)));
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(state))
+                .configure(configure)
+                .service(
+                    web::scope("/t/alice")
+                        .app_data(web::Data::new(alice))
+                        .configure(configure),
+                )
+                .service(
+                    web::scope("/t/off")
+                        .app_data(web::Data::new(preview_test_state("off-key")))
+                        .configure(configure),
+                ),
+        )
+        .await;
+        let body = json!({"request_id":"nonce","route_id":"selected","plan_token":token,
+            "departure_at":"2026-12-14T12:00:00+08:00","fetch_weather":false});
+        for (prefix, key, expected, code) in [
+            ("", "other", 401, "unauthorized"),
+            ("/t/off", "off-key", 404, "departure_inputs_disabled"),
+            ("/t/alice", "alice-key", 404, "forecast_plan_unavailable"),
+            ("/t/alice", "key", 401, "unauthorized"),
+        ] {
+            let req = test::TestRequest::post()
+                .uri(&format!("{prefix}{URL}"))
+                .insert_header(("X-API-Key", key))
+                .set_json(&body)
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status().as_u16(), expected);
+            let out: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(out["error"], code);
+            assert!(!out.to_string().contains(&token));
+        }
+        let req = test::TestRequest::post()
+            .uri(URL)
+            .insert_header((AUTHORIZATION, "Bearer key"))
+            .set_json(&body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        let out: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(out["route_id"], "selected");
+        assert_eq!(out["geometry_source"], "nio_summary");
+        assert_eq!(out["segments"], json!([]));
+        assert!(out.get("plan_token").is_none());
+        for (k, v) in [
+            ("route_id", json!("")),
+            ("plan_token", json!("invalid")),
+            ("departure_at", json!("2026-12-14 13:00:00")),
+            ("points", json!([])),
+        ] {
+            let mut invalid = body.clone();
+            invalid[k] = v;
+            let req = test::TestRequest::post()
+                .uri(URL)
+                .insert_header(("X-API-Key", "key"))
+                .set_json(invalid)
+                .to_request();
+            assert_eq!(
+                test::call_service(&app, req).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let req = test::TestRequest::post()
+            .uri(URL)
+            .insert_header(("X-API-Key", "key"))
+            .insert_header((CONTENT_TYPE, "application/json"))
+            .set_payload(vec![b' '; 8193])
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     const PREVIEW: &str = "/api/v1/vehicle/route/energy-preview";
@@ -2448,6 +2601,7 @@ mod tests {
             live_activity: Arc::new(LiveActivityCoordinator::new(store.clone(), None)),
             store,
             api_key: Some(Arc::from("test-key")),
+            forecast_plans: None,
             tenant_mode: false,
             poll_interval: Duration::from_secs(60),
             match_window: Duration::from_secs(1_800),
@@ -2535,6 +2689,7 @@ mod tests {
             live_activity: Arc::new(LiveActivityCoordinator::new(store.clone(), None)),
             store,
             api_key: Some(Arc::from("test-key")),
+            forecast_plans: None,
             tenant_mode: false,
             poll_interval: Duration::from_secs(60),
             match_window: Duration::from_secs(1_800),

@@ -1790,12 +1790,39 @@ struct PlanRouteOutcome: Decodable, Equatable, Sendable {
     let serverTime: Int64?
     let toastMsg: String?
     let plans: [PlannedRouteOption]
+    let forecastPlanToken: String?
 
     enum CodingKeys: String, CodingKey {
         case requestID = "request_id"
         case serverTime = "server_time"
         case toastMsg = "toast_msg"
         case plans
+        case forecastPlanToken = "forecast_plan_token"
+    }
+
+    init(requestID: String?, serverTime: Int64?, toastMsg: String?, plans: [PlannedRouteOption],
+         forecastPlanToken: String? = nil) {
+        self.requestID = requestID
+        self.serverTime = serverTime
+        self.toastMsg = toastMsg
+        self.plans = plans
+        self.forecastPlanToken = forecastPlanToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = try values.decodeIfPresent(String.self, forKey: .requestID)
+        serverTime = try values.decodeIfPresent(Int64.self, forKey: .serverTime)
+        toastMsg = try values.decodeIfPresent(String.self, forKey: .toastMsg)
+        plans = try values.decode([PlannedRouteOption].self, forKey: .plans)
+        // Planning and sending must also work with a legacy or malformed optional token.
+        if let token = try? values.decode(String.self, forKey: .forecastPlanToken),
+           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           token.unicodeScalars.count <= 512, token.rangeOfCharacter(from: .controlCharacters) == nil {
+            forecastPlanToken = token
+        } else {
+            forecastPlanToken = nil
+        }
     }
 }
 

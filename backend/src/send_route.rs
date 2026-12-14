@@ -256,6 +256,8 @@ pub struct PlannedRouteOption {
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct PlanRouteOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast_plan_token: Option<String>,
     pub request_id: Option<String>,
     pub server_time: Option<i64>,
     pub toast_msg: Option<String>,
@@ -378,6 +380,10 @@ impl UpstreamFailButtonInfo {
 
 #[derive(Debug, Deserialize)]
 struct UpstreamPlan {
+    // Optional opaque steps, never part of the vehicle payload. Parse only
+    // after associating them with a usable candidate on an opted-in /plan.
+    #[serde(default)]
+    steps: Value,
     #[serde(default)]
     route_id: Option<String>,
     #[serde(default)]
@@ -521,6 +527,7 @@ struct UpstreamSwapClone {
 }
 
 struct ConvertedPlan {
+    raw_steps: Value,
     upstream_request: UpstreamSendRouteRequest,
     option: PlannedRouteOption,
     summary: PlannedRouteSummary,
@@ -668,17 +675,13 @@ impl NioSendRouteClient {
         &self,
         input: PlanRouteInput,
         vehicle_ctx: RouteVehicleContext,
+        cache: Option<&crate::departure_features::PlanCache>,
     ) -> Result<PlanRouteOutcome, SendRouteError> {
         let include_charge_stops = input.include_charge_stops.unwrap_or(true);
         let parsed = self
             .fetch_converted_plans(&input.poi_list, &vehicle_ctx, include_charge_stops)
             .await?;
-        Ok(PlanRouteOutcome {
-            request_id: parsed.request_id,
-            server_time: parsed.server_time,
-            toast_msg: parsed.toast_msg,
-            plans: parsed.plans.into_iter().map(|item| item.option).collect(),
-        })
+        Ok(parsed.into_outcome(cache))
     }
 
     /// Sends one explicit route payload to the bound vehicle. Never auto-retries
@@ -1036,6 +1039,30 @@ fn build_route_plan_request(
         },
         filter: HashMap::new(),
     })
+}
+
+impl ParsedRoutePlan {
+    fn into_outcome(
+        self,
+        cache: Option<&crate::departure_features::PlanCache>,
+    ) -> PlanRouteOutcome {
+        let forecast_plan_token = cache.and_then(|c| {
+            c.remember(self.plans.iter().map(|item| {
+                (
+                    item.option.route_id.as_deref(),
+                    item.option.energy_input.as_ref(),
+                    &item.raw_steps,
+                )
+            }))
+        });
+        PlanRouteOutcome {
+            forecast_plan_token,
+            request_id: self.request_id,
+            server_time: self.server_time,
+            toast_msg: self.toast_msg,
+            plans: self.plans.into_iter().map(|item| item.option).collect(),
+        }
+    }
 }
 
 fn parse_route_plan_envelope(
@@ -1465,6 +1492,7 @@ fn convert_plan(
     };
 
     Some(ConvertedPlan {
+        raw_steps: plan.steps,
         upstream_request,
         option,
         summary,
@@ -2114,6 +2142,50 @@ mod tests {
         );
         assert_eq!(plan.summary.route_id.as_deref(), Some("nio-route-998877"));
         assert_eq!(plan.summary.poi_count, 4);
+        assert!(upstream_val.get("forecast_plan_token").is_none());
+        assert!(upstream_val.get("steps").is_none());
+        assert!(
+            serde_json::to_value(parsed.into_outcome(None))
+                .unwrap()
+                .get("forecast_plan_token")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn planning_token_binds_steps_only_to_the_converted_candidate() {
+        let envelope: Envelope = serde_json::from_value(json!({
+            "result_code":"success",
+            "data":{"plans":[
+                {"route_id":"skipped", "steps":[{"distance": 1000,"is_highway":false}]},
+                {"route_id":"selected", "steps":[{"distance": 1000,"is_highway":true}],
+                 "summary":{"drive_distance": 1000,"plan_driver_duration": 80},
+                 "resources_and_points":[
+                    {"station_type":"orig","poi_name":"start","location":"117.70,39.01","need_send_vehicle":true},
+                    {"station_type":"dest","poi_name":"end","location":"117.71,39.01","need_send_vehicle":true}
+                 ]}
+            ]}
+        })).unwrap();
+        let parsed =
+            parse_route_plan_envelope("test", Some((39.01, 117.70)), envelope, true).unwrap();
+        let cache = crate::departure_features::PlanCache::new(
+            crate::nio_departure_datum::NioDatum::Unverified,
+            false,
+        );
+        let planned = parsed.into_outcome(Some(&cache));
+        assert_eq!(planned.plans.len(), 1);
+        let result = cache
+            .inputs(crate::departure_features::InputsRequest {
+                request_id: "nonce".into(),
+                route_id: "selected".into(),
+                plan_token: planned.forecast_plan_token.unwrap(),
+                departure_at: "2026-12-14T12:00:00+08:00".into(),
+                fetch_weather: false,
+                fetch_terrain: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.segments[0].is_highway, Some(true));
     }
 
     #[test]

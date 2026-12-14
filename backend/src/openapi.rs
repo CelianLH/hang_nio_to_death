@@ -590,6 +590,31 @@ pub fn document() -> Value {
     );
     add("/api/v1/vehicle/route/plan", "post", route_plan);
 
+    let mut inputs = operation(
+        "departureForecastInputs",
+        "读取已规划路线的出发前估算参数（默认关闭）",
+        "使用同一租户、同一组规划令牌及选中的方案 ID。需要普通 API_KEY、NIO_DEPARTURE_ENERGY_ENABLED 和 NIO_DEPARTURE_FORECAST_INPUTS_ENABLED。未确认坐标系不查地形和天气。每项查询另需服务端开关和本次明确同意。只读，不发车机、不写数据库。",
+        "行程",
+        "ForecastInputs",
+        true,
+    );
+    inputs["requestBody"] = request_body(
+        "InputsRequest",
+        "最多 8 KiB；只接受已有规划，不接受任意坐标、网址或外部路线。",
+    );
+    error(
+        &mut inputs,
+        "400",
+        "invalid_request：参数、时间或令牌格式无效。",
+    );
+    error(
+        &mut inputs,
+        "404",
+        "departure_inputs_disabled：未启用；forecast_plan_unavailable：规划过期、重启或被淘汰，或与当前租户和方案不匹配，请重新规划。",
+    );
+    error(&mut inputs, "413", "payload_too_large：正文超过 8 KiB。");
+    add("/api/v1/vehicle/route/forecast-inputs", "post", inputs);
+
     let mut preview = operation(
         "previewRouteEnergy",
         "按选中路线估算出发前耗电（默认关闭）",
@@ -1000,6 +1025,7 @@ fn operation(
             | "vehicleTrips"
             | "vehicleAction"
             | "previewRouteEnergy"
+            | "departureForecastInputs"
     ) {
         value["responses"].as_object_mut().unwrap().remove("500");
     }
@@ -1127,6 +1153,145 @@ fn add_forecast_schemas(add: &mut impl FnMut(&str, Value)) {
     let route_id = || {
         nullable(json!({"type":"string","minLength":1,"maxLength":512,"description":"方案标识。"}))
     };
+    add(
+        "InputsRequest",
+        input(
+            "读取某条备选路线。令牌只在本租户短时有效；重复试算请使用新请求标识。",
+            &[
+                ("request_id", request_id()),
+                (
+                    "plan_token",
+                    json!({"type":"string","format":"uuid","description":"规划响应顶层 forecast_plan_token。"}),
+                ),
+                (
+                    "route_id",
+                    json!({"type":"string","minLength":1,"maxLength":512,"description":"用户选中的官方方案 ID。"}),
+                ),
+                (
+                    "departure_at",
+                    date_time("带时区的出发时间，年份 2000–2100。"),
+                ),
+                (
+                    "fetch_weather",
+                    boolean("本次同意向 Open-Meteo 发送至多三个保留一位小数的粗略格点，查询气温。"),
+                ),
+                (
+                    "fetch_terrain",
+                    json!({"type":"boolean","default":false,"description":"本次同意向 Copernicus DEM 服务请求沿线地形瓦片与字节范围。"}),
+                ),
+            ],
+            &["fetch_terrain"],
+        ),
+    );
+    add(
+        "ForecastInputs",
+        object(
+            "按已选路线返回只读输入。来源或覆盖不足时报告缺项，不返回坐标。没有有效分段时仅返回摘要及空数组。",
+            &[
+                ("request_id", request_id()),
+                ("route_id", text("官方方案标识。")),
+                ("departure_at", date_time("出发时间。")),
+                ("distance_m", number("官方规划距离（米）。")),
+                ("duration_s", integer("官方驾驶时长（秒），不含补能停留。")),
+                (
+                    "segments",
+                    json!({"type":"array","maxItems":256,"items":reference("InputSegment")}),
+                ),
+                (
+                    "missing_inputs",
+                    json!({"type":"array","items":{"type":"string"},"description":"缺失或不完整的输入，包括未提供的真实分段时长。"}),
+                ),
+                (
+                    "geometry_source",
+                    text_enum(
+                        "校正后的路线、仅官方步距或只有摘要。",
+                        &["nio_steps_wgs84", "nio_steps", "nio_summary"],
+                    ),
+                ),
+                (
+                    "coordinate_basis",
+                    text_enum(
+                        "仅显式配置允许坐标转换。近似逆算非官方测绘。",
+                        &[
+                            "unverified",
+                            "declared_wgs84",
+                            "configured_gcj02_inverse_approx",
+                        ],
+                    ),
+                ),
+                (
+                    "terrain_source",
+                    text_enum(
+                        "数字表面模型估算，非实测道路高程。",
+                        &["copernicus_dem", "unavailable"],
+                    ),
+                ),
+                (
+                    "weather_source",
+                    text_enum("气温来源。", &["open_meteo", "unavailable"]),
+                ),
+            ],
+            None,
+        ),
+    );
+    add(
+        "InputSegment",
+        object(
+            "上游步骤按顺序汇总。只提供有依据的信息，不从驾驶均速反推限速。",
+            &[
+                (
+                    "distance_m",
+                    number("分段距离（米）；小幅归一以符合规划总距离。"),
+                ),
+                ("duration_s", number("分段驾驶时长（秒）。")),
+                (
+                    "timing",
+                    text_enum(
+                        "当前均为按距离分摊，非上游分段 ETA。",
+                        &["planned", "allocated"],
+                    ),
+                ),
+                (
+                    "is_highway",
+                    nullable(boolean("上游明确给出的高速标识，同组冲突或缺失则未知。")),
+                ),
+                (
+                    "elevation_delta_m",
+                    nullable(number(
+                        "高程变化近似值（米）；短段、缺测、噪声或异常坡度时为空。",
+                    )),
+                ),
+                (
+                    "speed_limit_kph",
+                    nullable(number("限速（km/h），未知时为空。")),
+                ),
+                (
+                    "signal_count",
+                    nullable(integer("信号灯数量，未知时为空。")),
+                ),
+                ("weather", nullable(reference("InputWeather"))),
+            ],
+            None,
+        ),
+    );
+    add(
+        "InputWeather",
+        object(
+            "取距离预计经过时刻最近的整点预报；不向未采样路段外推。",
+            &[
+                (
+                    "valid_at",
+                    date_time("供应商返回的整点预报时刻，不是取数时刻或预报发布时间。"),
+                ),
+                ("temperature_c", range(-65.0, 70.0, "气温（℃）。")),
+                (
+                    "headwind_kph",
+                    nullable(number("沿行驶方向的迎风分量（km/h），未知时为空。")),
+                ),
+            ],
+            None,
+        ),
+    );
     add(
         "ForecastRequest",
         input(
@@ -3352,6 +3517,10 @@ fn schemas() -> Value {
         object(
             "加电路线规划响应。",
             &[
+                (
+                    "forecast_plan_token",
+                    json!({"type":"string","format":"uuid","description":"可选。仅启用路线输入且有可用方案时提供。同一租户内 10 分钟有效，服务重启或缓存淘汰会提前失效；仅用于按 route_id 读取估算输入。"}),
+                ),
                 ("request_id", opt(text("上游请求 ID。"), "可选。")),
                 ("server_time", opt(integer("上游服务端时间戳。"), "可选。")),
                 ("toast_msg", opt(text("上游提示文案。"), "可选。")),
@@ -3886,7 +4055,7 @@ mod tests {
             "VehicleTripTrack",
             "VehicleTripTrackPoint",
         ] {
-            let marker = format!("pub struct {name} {{");
+            let marker = format!("struct {name} {{");
             let body = source
                 .split_once(&marker)
                 .unwrap()
@@ -3917,11 +4086,17 @@ mod tests {
         let control = include_str!("vehicle_control.rs");
         let forecast = include_str!("power_forecast.rs");
         let routes = include_str!("send_route.rs");
+        let inputs = include_str!("departure_features.rs");
         for (source, name) in [
             (control, "ActionInput"),
             (control, "ActionOutcome"),
             (routes, "PlannedRouteEnergyInput"),
             (routes, "PlannedRouteOption"),
+            (routes, "PlanRouteOutcome"),
+            (inputs, "InputsRequest"),
+            (inputs, "ForecastInputs"),
+            (inputs, "InputSegment"),
+            (inputs, "InputWeather"),
             (forecast, "ForecastRequest"),
             (forecast, "ForecastRoute"),
             (forecast, "RoadSegment"),
@@ -3931,7 +4106,7 @@ mod tests {
             (forecast, "ForecastResponse"),
             (forecast, "EnergyBreakdown"),
         ] {
-            let marker = format!("pub struct {name} {{");
+            let marker = format!("struct {name} {{");
             let body = source
                 .split_once(&marker)
                 .unwrap()

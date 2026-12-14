@@ -1269,6 +1269,96 @@
         ],
         "type": "object"
       },
+      "ForecastInputs": {
+        "description": "按已选路线返回只读输入。来源或覆盖不足时报告缺项，不返回坐标。没有有效分段时仅返回摘要及空数组。",
+        "properties": {
+          "coordinate_basis": {
+            "description": "仅显式配置允许坐标转换。近似逆算非官方测绘。",
+            "enum": [
+              "unverified",
+              "declared_wgs84",
+              "configured_gcj02_inverse_approx"
+            ],
+            "type": "string"
+          },
+          "departure_at": {
+            "description": "出发时间。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "distance_m": {
+            "description": "官方规划距离（米）。",
+            "type": "number"
+          },
+          "duration_s": {
+            "description": "官方驾驶时长（秒），不含补能停留。",
+            "type": "integer"
+          },
+          "geometry_source": {
+            "description": "校正后的路线、仅官方步距或只有摘要。",
+            "enum": [
+              "nio_steps_wgs84",
+              "nio_steps",
+              "nio_summary"
+            ],
+            "type": "string"
+          },
+          "missing_inputs": {
+            "description": "缺失或不完整的输入，包括未提供的真实分段时长。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "description": "本次试算的随机标识。",
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route_id": {
+            "description": "官方方案标识。",
+            "type": "string"
+          },
+          "segments": {
+            "items": {
+              "$ref": "#/components/schemas/InputSegment"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "terrain_source": {
+            "description": "数字表面模型估算，非实测道路高程。",
+            "enum": [
+              "copernicus_dem",
+              "unavailable"
+            ],
+            "type": "string"
+          },
+          "weather_source": {
+            "description": "气温来源。",
+            "enum": [
+              "open_meteo",
+              "unavailable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "route_id",
+          "departure_at",
+          "distance_m",
+          "duration_s",
+          "segments",
+          "missing_inputs",
+          "geometry_source",
+          "coordinate_basis",
+          "terrain_source",
+          "weather_source"
+        ],
+        "type": "object"
+      },
       "ForecastRequest": {
         "additionalProperties": false,
         "description": "出发前情景参数。请求与路线标识均不可为空白或包含控制字符。",
@@ -1730,6 +1820,170 @@
         "required": [
           "order_no",
           "occurred_at"
+        ],
+        "type": "object"
+      },
+      "InputSegment": {
+        "description": "上游步骤按顺序汇总。只提供有依据的信息，不从驾驶均速反推限速。",
+        "properties": {
+          "distance_m": {
+            "description": "分段距离（米）；小幅归一以符合规划总距离。",
+            "type": "number"
+          },
+          "duration_s": {
+            "description": "分段驾驶时长（秒）。",
+            "type": "number"
+          },
+          "elevation_delta_m": {
+            "anyOf": [
+              {
+                "description": "高程变化近似值（米）；短段、缺测、噪声或异常坡度时为空。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "is_highway": {
+            "anyOf": [
+              {
+                "description": "上游明确给出的高速标识，同组冲突或缺失则未知。",
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal_count": {
+            "anyOf": [
+              {
+                "description": "信号灯数量，未知时为空。",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "speed_limit_kph": {
+            "anyOf": [
+              {
+                "description": "限速（km/h），未知时为空。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "timing": {
+            "description": "当前均为按距离分摊，非上游分段 ETA。",
+            "enum": [
+              "planned",
+              "allocated"
+            ],
+            "type": "string"
+          },
+          "weather": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InputWeather"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "distance_m",
+          "duration_s",
+          "timing",
+          "is_highway",
+          "elevation_delta_m",
+          "speed_limit_kph",
+          "signal_count",
+          "weather"
+        ],
+        "type": "object"
+      },
+      "InputWeather": {
+        "description": "取距离预计经过时刻最近的整点预报；不向未采样路段外推。",
+        "properties": {
+          "headwind_kph": {
+            "anyOf": [
+              {
+                "description": "沿行驶方向的迎风分量（km/h），未知时为空。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "temperature_c": {
+            "description": "气温（℃）。",
+            "maximum": 70.0,
+            "minimum": -65.0,
+            "type": "number"
+          },
+          "valid_at": {
+            "description": "供应商返回的整点预报时刻，不是取数时刻或预报发布时间。",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "valid_at",
+          "temperature_c",
+          "headwind_kph"
+        ],
+        "type": "object"
+      },
+      "InputsRequest": {
+        "additionalProperties": false,
+        "description": "读取某条备选路线。令牌只在本租户短时有效；重复试算请使用新请求标识。",
+        "properties": {
+          "departure_at": {
+            "description": "带时区的出发时间，年份 2000–2100。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "fetch_terrain": {
+            "default": false,
+            "description": "本次同意向 Copernicus DEM 服务请求沿线地形瓦片与字节范围。",
+            "type": "boolean"
+          },
+          "fetch_weather": {
+            "description": "本次同意向 Open-Meteo 发送至多三个保留一位小数的粗略格点，查询气温。",
+            "type": "boolean"
+          },
+          "plan_token": {
+            "description": "规划响应顶层 forecast_plan_token。",
+            "format": "uuid",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "本次试算的随机标识。",
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route_id": {
+            "description": "用户选中的官方方案 ID。",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "plan_token",
+          "route_id",
+          "departure_at",
+          "fetch_weather"
         ],
         "type": "object"
       },
@@ -2644,6 +2898,11 @@
       "PlanRouteOutcome": {
         "description": "加电路线规划响应。",
         "properties": {
+          "forecast_plan_token": {
+            "description": "可选。仅启用路线输入且有可用方案时提供。同一租户内 10 分钟有效，服务重启或缓存淘汰会提前失效；仅用于按 route_id 读取估算输入。",
+            "format": "uuid",
+            "type": "string"
+          },
           "plans": {
             "description": "可用的规划方案列表。",
             "items": {
@@ -9066,6 +9325,87 @@
           }
         ],
         "summary": "按选中路线估算出发前耗电（默认关闭）",
+        "tags": [
+          "行程"
+        ]
+      }
+    },
+    "/api/v1/vehicle/route/forecast-inputs": {
+      "post": {
+        "description": "使用同一租户、同一组规划令牌及选中的方案 ID。需要普通 API_KEY、NIO_DEPARTURE_ENERGY_ENABLED 和 NIO_DEPARTURE_FORECAST_INPUTS_ENABLED。未确认坐标系不查地形和天气。每项查询另需服务端开关和本次明确同意。只读，不发车机、不写数据库。",
+        "operationId": "departureForecastInputs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InputsRequest"
+              }
+            }
+          },
+          "description": "最多 8 KiB；只接受已有规划，不接受任意坐标、网址或外部路线。",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForecastInputs"
+                }
+              }
+            },
+            "description": "请求成功。"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "invalid_request：参数、时间或令牌格式无效。"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "unauthorized：普通 API Key 缺失/不匹配。"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "departure_inputs_disabled：未启用；forecast_plan_unavailable：规划过期、重启或被淘汰，或与当前租户和方案不匹配，请重新规划。"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "payload_too_large：正文超过 8 KiB。"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "summary": "读取已规划路线的出发前估算参数（默认关闭）",
         "tags": [
           "行程"
         ]

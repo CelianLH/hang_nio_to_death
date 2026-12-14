@@ -1671,7 +1671,7 @@ final class VehicleViewModel: ObservableObject {
         return stations
     }
 
-    func fetchPowerForecast(_ input: PowerForecastRequest) async throws -> PowerForecastResponse {
+    func fetchDepartureRouteFeatures(_ input: DepartureRouteFeaturesRequest) async throws -> DepartureRouteFeatures {
         #if DEBUG
         if isDesignPreview {
             throw BackendClientError.invalidBaseURL
@@ -1682,7 +1682,7 @@ final class VehicleViewModel: ObservableObject {
         }
         let revision = settingsRevision
         try Task.checkCancellation()
-        let outcome = try await client(for: configuration).fetchPowerForecast(input)
+        let outcome = try await client(for: configuration).fetchDepartureRouteFeatures(input)
         guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
         try Task.checkCancellation()
         return outcome
