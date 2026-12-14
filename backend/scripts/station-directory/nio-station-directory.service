@@ -1,0 +1,25 @@
+[Unit]
+Description=Refresh one swap station directory keyword
+After=network.target
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=nio-station-directory
+StateDirectoryMode=0700
+LoadCredentialEncrypted=query:/etc/nio-station-directory/query.cred
+ExecStart=/usr/bin/python3 -I -B /opt/nio-station-directory/catalog.py
+TimeoutStartSec=25
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitCORE=0
+MemoryMax=64M

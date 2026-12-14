@@ -1,0 +1,28 @@
+[Unit]
+Description=Refresh one swap station directory keyword
+After=niops.service niops-edge.service
+ConditionPathExists=/run/niops-edge/region/current
+Requisite=niops.service
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=niops-directory
+StateDirectoryMode=0700
+LoadCredentialEncrypted=query:/opt/niops/secure/query.cred
+LoadCredential=region:/run/niops-edge/region/current
+ExecStart=/usr/bin/python3 -I -B /opt/niops/directory/catalog.py
+TimeoutStartSec=25
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitCORE=0
+MemoryMax=64M

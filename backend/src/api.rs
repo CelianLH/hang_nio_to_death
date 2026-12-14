@@ -27,7 +27,7 @@ use crate::{
         VehicleChargingSessionPage, VehicleProfileResponse, VehicleSnapshotPage, VehicleTripPage,
         VehicleTripTrack,
     },
-    nearby_stations::{NearbyError, NearbyStationResult, NioNearbyStationClient},
+    nearby_stations::{NearbyStation, NearbyStationResult, NioNearbyStationClient},
     nio_login::{LoginError, LoginInput, NioLogin, SmsInput},
     poller::{PollError, Poller},
     provider::{NioStationProvider, ProviderError},
@@ -256,6 +256,12 @@ struct StraightLineEnergyRequest {
 
 #[derive(Debug, Deserialize)]
 struct NearbyStationsRequest {
+    zoom_level: Option<u8>,
+    screen_ratio: Option<f64>,
+    vehicle_latitude: Option<f64>,
+    vehicle_longitude: Option<f64>,
+    latitude_delta: Option<f64>,
+    longitude_delta: Option<f64>,
     latitude: f64,
     longitude: f64,
 }
@@ -1077,17 +1083,19 @@ async fn create_swap_order(
         template.url_template.replace("{station_id}", &station_id),
         station_template_token(&state, template),
     );
-    let coordinates = provider.fetch_coordinates().await?;
-    state
+    let result = runtime
+        .create(input, &provider)
+        .await
+        .map_err(swap_order_error)?;
+    // A bookkeeping error must never hide a successfully created order.
+    if let Err(error) = state
         .store
-        .update_swap_station_coordinates(&station_id, coordinates.latitude, coordinates.longitude)
-        .await?;
-    Ok(web::Json(
-        runtime
-            .create(input, coordinates)
-            .await
-            .map_err(swap_order_error)?,
-    ))
+        .update_swap_station_coordinates(&station_id, result.latitude, result.longitude)
+        .await
+    {
+        tracing::warn!(%error, "could not cache coordinates of confirmed swap station");
+    }
+    Ok(web::Json(result))
 }
 
 async fn available_coupons(
@@ -1186,6 +1194,9 @@ fn swap_order_error(error: SwapOrderError) -> ApiError {
             (StatusCode::SERVICE_UNAVAILABLE, "swap_order_disabled")
         }
         SwapOrderError::Rejected(_) => (StatusCode::CONFLICT, "swap_order_rejected"),
+        SwapOrderError::StationPreflight(_) | SwapOrderError::StationPreflightExpired => {
+            (StatusCode::CONFLICT, "swap_station_not_verified")
+        }
         _ => (StatusCode::BAD_GATEWAY, "swap_order_failed"),
     };
     tracing::warn!(%error, "NIO swap-order request did not complete");
@@ -1256,15 +1267,185 @@ async fn list_stations(
 ) -> Result<web::Json<SwapStationPage>, ApiError> {
     authorize(&state, &request)?;
     let limit = query.limit.clamp(1, 200);
-    let items = state
-        .store
-        .list_swap_stations(limit, query.offset, query.q.as_deref())
-        .await?;
+    let offset = query.offset;
+    let Some(term) = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) else {
+        let items = state.store.list_swap_stations(limit, offset, None).await?;
+        return Ok(web::Json(SwapStationPage {
+            items,
+            limit,
+            offset,
+            source: "local",
+        }));
+    };
+    let name = normalize_search_name(term).map_err(station_search_error)?;
+    let hits = merged_station_search(&state, &name, offset.saturating_add(limit)).await?;
+    let now = Utc::now();
+    let items = hits
+        .rows
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|(s, old)| {
+            let mut row = old.unwrap_or_else(|| SwapStation {
+                station_id: s.station_id.clone(),
+                station_name: String::new(),
+                station_address: None,
+                latitude: None,
+                longitude: None,
+                operator_id: None,
+                operator_name: None,
+                source_order_no: None,
+                first_seen_at: now,
+                last_seen_at: now,
+                updated_at: now,
+            });
+            row.station_name = s.name;
+            row.station_address = s.address.or(row.station_address);
+            row.latitude = s.latitude.or(row.latitude);
+            row.longitude = s.longitude.or(row.longitude);
+            row
+        })
+        .collect();
     Ok(web::Json(SwapStationPage {
         items,
         limit,
-        offset: query.offset,
+        offset,
+        source: hits.source,
     }))
+}
+
+struct StationHits {
+    remote_count: usize,
+    rows: Vec<(SwapStationSearchItem, Option<SwapStation>)>,
+    source: &'static str,
+    request_id: Option<String>,
+}
+
+async fn merged_station_search(
+    state: &AppState,
+    name: &str,
+    limit: u32,
+) -> Result<StationHits, ApiError> {
+    let client = state.station_search();
+    let remote = async {
+        let client = client.ok_or_else(vehicle_not_configured)?;
+        tokio::time::timeout(Duration::from_secs(7), client.search(name))
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "station_timeout",
+                message: "蔚来站点搜索超时，请重试。".into(),
+            })?
+            .map_err(station_search_error)
+    };
+    let (local, remote) =
+        tokio::join!(state.store.list_swap_stations(limit, 0, Some(name)), remote);
+    let local = match local {
+        Ok(rows) => rows,
+        Err(e) if remote.is_ok() => {
+            tracing::warn!(%e,"station directory unavailable");
+            Vec::new()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let result = match remote {
+        Ok(result) => Some(result),
+        Err(e) if local.is_empty() => return Err(e),
+        Err(_) => {
+            tracing::warn!("serving cached station matches after remote search failure");
+            None
+        }
+    };
+    let hits = merge_station_hits(local, result);
+    for (station, _) in &hits.rows[..hits.remote_count] {
+        if let (Some(lat), Some(lon)) = (station.latitude, station.longitude) {
+            cache_station(
+                state,
+                &station.station_id,
+                &station.name,
+                station.address.as_deref(),
+                lat,
+                lon,
+            )
+            .await;
+        }
+    }
+    Ok(hits)
+}
+
+fn merge_station_hits(
+    local: Vec<SwapStation>,
+    remote: Option<SwapStationSearchResult>,
+) -> StationHits {
+    let mut rows: Vec<(SwapStationSearchItem, Option<SwapStation>)> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    let mut source = "local";
+    let mut request_id = None;
+    if let Some(result) = remote {
+        request_id = result.request_id;
+        source = "remote";
+        for station in result.stations {
+            if seen.contains_key(&station.station_id) || station.name.trim().is_empty() {
+                continue;
+            }
+            seen.insert(station.station_id.clone(), rows.len());
+            rows.push((station, None));
+        }
+    }
+    let remote_count = rows.len();
+    for row in local {
+        if let Some(&index) = seen.get(&row.station_id) {
+            let (item, old) = &mut rows[index];
+            if item.address.is_none() {
+                item.address = row.station_address.clone()
+            }
+            *old = Some(row);
+        } else {
+            if source == "remote" {
+                source = "merged"
+            }
+            rows.push((
+                SwapStationSearchItem {
+                    station_id: row.station_id.clone(),
+                    name: row.station_name.clone(),
+                    address: row.station_address.clone(),
+                    latitude: row.latitude,
+                    longitude: row.longitude,
+                    icon_url: None,
+                },
+                Some(row),
+            ));
+        }
+    }
+    StationHits {
+        rows,
+        source,
+        request_id,
+        remote_count,
+    }
+}
+
+async fn cache_station(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    address: Option<&str>,
+    lat: f64,
+    lon: f64,
+) {
+    if name.trim().is_empty()
+        || !valid_station_id(id)
+        || !route_estimate::valid_coordinate(lat, lon)
+    {
+        return;
+    }
+    if let Err(error) = state
+        .store
+        .upsert_searched_swap_station(id, name, address, lat, lon)
+        .await
+    {
+        tracing::warn!(%error,"failed to update station directory");
+    }
 }
 
 async fn search_stations(
@@ -1274,49 +1455,13 @@ async fn search_stations(
 ) -> Result<web::Json<SwapStationSearchResult>, ApiError> {
     authorize(&state, &request)?;
     let name = normalize_search_name(&query.name).map_err(station_search_error)?;
-    let local = state.store.list_swap_stations(50, 0, Some(&name)).await?;
-    if !local.is_empty() {
-        return Ok(web::Json(local_station_search_result(name, local)));
-    }
-    let client = state.station_search().ok_or_else(vehicle_not_configured)?;
-    let result = client.search(&name).await.map_err(station_search_error)?;
-    for station in &result.stations {
-        if let (Some(latitude), Some(longitude)) = (station.latitude, station.longitude) {
-            state
-                .store
-                .upsert_searched_swap_station(
-                    &station.station_id,
-                    &station.name,
-                    station.address.as_deref(),
-                    latitude,
-                    longitude,
-                )
-                .await?;
-        }
-    }
-    Ok(web::Json(result))
-}
-
-fn local_station_search_result(
-    query: String,
-    stations: Vec<SwapStation>,
-) -> SwapStationSearchResult {
-    SwapStationSearchResult {
-        query,
-        source: "local".to_owned(),
-        request_id: None,
-        stations: stations
-            .into_iter()
-            .map(|station| SwapStationSearchItem {
-                station_id: station.station_id,
-                name: station.station_name,
-                address: station.station_address,
-                longitude: station.longitude,
-                latitude: station.latitude,
-                icon_url: None,
-            })
-            .collect(),
-    }
+    let hits = merged_station_search(&state, &name, 200).await?;
+    Ok(web::Json(SwapStationSearchResult {
+        query: name,
+        source: hits.source.to_owned(),
+        request_id: hits.request_id,
+        stations: hits.rows.into_iter().map(|(item, _)| item).collect(),
+    }))
 }
 
 fn station_search_error(error: StationSearchError) -> ApiError {
@@ -1339,33 +1484,126 @@ async fn nearby_stations(
     input: web::Json<NearbyStationsRequest>,
 ) -> Result<web::Json<NearbyStationResult>, ApiError> {
     authorize(&state, &request)?;
-    if !route_estimate::valid_coordinate(input.latitude, input.longitude) {
+    let center = (input.latitude, input.longitude);
+    let vehicle = match (input.vehicle_latitude, input.vehicle_longitude) {
+        (Some(a), Some(b)) if route_estimate::valid_coordinate(a, b) => (a, b),
+        (None, None) => center,
+        _ => return Err(ApiError::bad_request("invalid vehicle coordinates")),
+    };
+    let zoom = input
+        .zoom_level
+        .unwrap_or(crate::nearby_stations::CAPTURED_ZOOM_LEVEL)
+        .clamp(4, 19);
+    let ratio = input
+        .screen_ratio
+        .unwrap_or(crate::nearby_stations::CAPTURED_SCREEN_RATIO)
+        .clamp(0.2, 5.0);
+    if !route_estimate::valid_coordinate(center.0, center.1) {
         return Err(ApiError::bad_request(
             "valid latitude and longitude are required",
         ));
     }
+    let spans = match (input.latitude_delta, input.longitude_delta) {
+        (Some(a), Some(b)) if a > 0.0 && b > 0.0 && a <= 180.0 && b <= 360.0 => Some((a, b)),
+        (None, None) => None,
+        _ => return Err(ApiError::bad_request("invalid viewport spans")),
+    };
     let client = state.nearby_stations().ok_or_else(vehicle_not_configured)?;
-    Ok(web::Json(
-        client
-            .search(input.latitude, input.longitude)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "NIO nearby station lookup failed");
-                ApiError {
-                    status: if matches!(error, NearbyError::InvalidCoordinates) {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::BAD_GATEWAY
-                    },
-                    code: if matches!(error, NearbyError::InvalidCoordinates) {
-                        "invalid_request"
-                    } else {
-                        "upstream_error"
-                    },
-                    message: error.to_string(),
+    let mut result = match tokio::time::timeout(
+        Duration::from_secs(8),
+        client.search_view(center, vehicle, zoom, ratio),
+    )
+    .await
+    {
+        Ok(Ok(result)) => result,
+        _ => {
+            let mut stations = Vec::new();
+            if let Some((dx, dy)) = spans {
+                let cached = state
+                    .store
+                    .stations_in_bounds(center.0, center.1, dx, dy)
+                    .await?;
+                for s in cached {
+                    if let (Some(latitude), Some(longitude)) = (s.latitude, s.longitude) {
+                        stations.push(NearbyStation {
+                            station_id: s.station_id,
+                            name: Some(s.station_name),
+                            latitude,
+                            longitude,
+                            straight_line_distance_km: 0.0,
+                        });
+                    }
                 }
-            })?,
-    ))
+            }
+            if stations.is_empty() {
+                return Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    code: "upstream_error",
+                    message: "蔚来附近地图暂时不可用，请重试。".into(),
+                });
+            }
+            NearbyStationResult {
+                source: "local",
+                fetched_at: Utc::now(),
+                viewport_zoom_level: zoom,
+                viewport_screen_ratio: ratio,
+                coverage: "cached_viewport_partial",
+                stations,
+            }
+        }
+    };
+    if result.source != "local" {
+        remember_pins(&state, &mut result.stations).await;
+    }
+    filter_viewport(&mut result.stations, center, spans, vehicle);
+    Ok(web::Json(result))
+}
+
+fn filter_viewport(
+    stations: &mut Vec<NearbyStation>,
+    center: (f64, f64),
+    spans: Option<(f64, f64)>,
+    vehicle: (f64, f64),
+) {
+    if let Some((dx, dy)) = spans {
+        stations.retain(|s| {
+            (s.latitude - center.0).abs() <= dx / 2.0 && (s.longitude - center.1).abs() <= dy / 2.0
+        });
+    }
+    for s in stations.iter_mut() {
+        s.straight_line_distance_km =
+            (route_estimate::straight_line_km(vehicle.0, vehicle.1, s.latitude, s.longitude)
+                * 10.0)
+                .round()
+                / 10.0;
+    }
+    stations.sort_by(|a, b| {
+        a.straight_line_distance_km
+            .total_cmp(&b.straight_line_distance_km)
+    });
+}
+
+async fn remember_pins(state: &AppState, pins: &mut [NearbyStation]) {
+    for pin in pins {
+        match pin.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                cache_station(
+                    state,
+                    &pin.station_id,
+                    name,
+                    None,
+                    pin.latitude,
+                    pin.longitude,
+                )
+                .await
+            }
+            None => {
+                if let Ok(Some(row)) = state.store.swap_station_by_id(&pin.station_id).await {
+                    pin.name = Some(row.station_name);
+                }
+            }
+        }
+    }
 }
 
 async fn get_station(
@@ -1422,7 +1660,7 @@ async fn nearest_station_live(
     let (latitude, longitude) =
         current_vehicle_position(&status).ok_or_else(position_unavailable)?;
     let nearby_client = state.nearby_stations().ok_or_else(vehicle_not_configured)?;
-    let nearby = nearby_client
+    let mut nearby = nearby_client
         .search(latitude, longitude)
         .await
         .map_err(|error| {
@@ -1433,6 +1671,7 @@ async fn nearest_station_live(
                 message: error.to_string(),
             }
         })?;
+    remember_pins(&state, &mut nearby.stations).await;
     let nearest = nearby
         .stations
         .into_iter()
@@ -1446,21 +1685,6 @@ async fn nearest_station_live(
             code: "no_nearby_station",
             message: "no nearby swap station was found".to_owned(),
         })?;
-    // Persist the identity so later lookups by ID can show the station name.
-    if let Some(name) = nearest.name.as_deref()
-        && let Err(error) = state
-            .store
-            .upsert_searched_swap_station(
-                &nearest.station_id,
-                name,
-                None,
-                nearest.latitude,
-                nearest.longitude,
-            )
-            .await
-    {
-        tracing::warn!(%error, "failed to persist nearest station identity");
-    }
     let live = station_live(&state, nearest.station_id.clone()).await?;
     Ok(web::Json(NearestStationLive {
         station_id: live.station_id,
@@ -2041,6 +2265,75 @@ mod tests {
     use super::*;
     use actix_web::{App, http::header::CONTENT_TYPE, test};
     use chrono::{TimeZone, Utc};
+
+    #[actix_web::test]
+    async fn cached_station_does_not_hide_new_remote_stations() {
+        let now = Utc::now();
+        let cached = SwapStation {
+            station_id: "PS-NIO-1".into(),
+            station_name: "旧名称".into(),
+            station_address: Some("示例区".into()),
+            latitude: None,
+            longitude: None,
+            operator_id: None,
+            operator_name: None,
+            source_order_no: None,
+            first_seen_at: now,
+            last_seen_at: now,
+            updated_at: now,
+        };
+        let hit = |id: &str, name: &str| SwapStationSearchItem {
+            station_id: id.into(),
+            name: name.into(),
+            address: None,
+            latitude: None,
+            longitude: None,
+            icon_url: None,
+        };
+        let remote = SwapStationSearchResult {
+            query: "示例区".into(),
+            source: "remote".into(),
+            request_id: None,
+            stations: vec![
+                hit("PS-NIO-1", "示例大道"),
+                hit("PS-NIO-2", "示例新站"),
+                hit("PS-NIO-2", "重复"),
+            ],
+        };
+        let mut extra = cached.clone();
+        extra.station_id = "PS-NIO-3".into();
+        let hits = merge_station_hits(vec![cached.clone(), extra], Some(remote));
+        assert_eq!(hits.source, "merged");
+        assert_eq!(hits.remote_count, 2);
+        assert_eq!(hits.rows.len(), 3);
+        assert_eq!(hits.rows[0].0.name, "示例大道");
+        assert_eq!(hits.rows[0].0.address.as_deref(), Some("示例区"));
+        assert_eq!(hits.rows[1].0.name, "示例新站");
+        assert_eq!(hits.rows[2].0.station_id, "PS-NIO-3");
+        let offline = merge_station_hits(vec![cached], None);
+        assert_eq!(offline.source, "local");
+        assert_eq!(offline.rows.len(), 1);
+    }
+
+    #[actix_web::test]
+    async fn map_pan_filters_by_view_but_measures_from_vehicle() {
+        let pin = |id: &str, lat| NearbyStation {
+            station_id: id.into(),
+            name: None,
+            latitude: lat,
+            longitude: 121.0,
+            straight_line_distance_km: 0.0,
+        };
+        let mut pins = vec![
+            pin("PS-NIO-1", 31.0),
+            pin("PS-NIO-2", 31.1),
+            pin("PS-NIO-3", 31.09),
+        ];
+        filter_viewport(&mut pins, (31.1, 121.0), Some((0.04, 0.04)), (31.0, 121.0));
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].station_id, "PS-NIO-3");
+        assert_eq!(pins[1].straight_line_distance_km, 11.1);
+    }
 
     fn tenant_test_state(store: Store, key: &str) -> AppState {
         AppState {

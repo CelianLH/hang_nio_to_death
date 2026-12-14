@@ -597,6 +597,9 @@ struct NearestStationLive: Decodable, Sendable {
     let feePeriods: [FeePeriodEntry]
     let feeNotices: [String]
     let batteryReadiness: [BatteryReadinessEntry]
+    let queue: QueueInfo?
+    let capturedAt: String?
+    var observedAt: Date? = nil
     let isScannable: Bool?
     let statusTags: [StatusTag]?
     let notification: String?
@@ -609,6 +612,8 @@ struct NearestStationLive: Decodable, Sendable {
         case feePeriods = "fee_periods"
         case feeNotices = "fee_notices"
         case batteryReadiness = "battery_readiness"
+        case queue
+        case capturedAt = "captured_at"
         case isScannable = "is_scannable"
         case statusTags = "status_tags"
         case notification
@@ -678,12 +683,14 @@ struct NearestStationLive: Decodable, Sendable {
         let batteries = batteryReadiness.enumerated().map { index, entry -> BatteryModel in
             let type: String
             switch entry.capacityKwh {
+            case 60: type = "60 kWh"
+            case 85: type = "85 kWh"
             case 70: type = "70 kWh"
             case 75: type = "75 kWh"
             case 100: type = "100 kWh"
             case 102: type = "102 kWh"
             case 150: type = "150 kWh"
-            default: type = "其他电池"
+            default: type = "容量未知"
             }
             let slot = entry.slotID ?? 0
             let trimmedID = entry.batteryID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -697,7 +704,9 @@ struct NearestStationLive: Decodable, Sendable {
                     : nil,
                 isOccupied: entry.batteryOccupied ?? false,
                 manufactureDate: entry.productionDate,
-                slotID: slot
+                slotID: slot,
+                readinessKnown: entry.batteryOccupied != nil,
+                progressKnown: entry.progressPercent.map { (0...100).contains($0) } == true
             )
         }
         .sorted { $0.slotID < $1.slotID }
@@ -706,20 +715,125 @@ struct NearestStationLive: Decodable, Sendable {
         let feeInfo = fees.isEmpty && periods.isEmpty && feeNotices.isEmpty
             ? nil
             : FeeInfo(currentFees: fees, periods: periods, notices: feeNotices)
-        let unavailableText = statusTags?.first {
-            $0.type?.localizedCaseInsensitiveCompare("negative") == .orderedSame
-        }?.text
+        let live = summary()
+        let unavailableText = live.reason
         return SwapStationSnapshot(
             batteries: batteries,
             feeInfo: feeInfo,
             serviceState: StationServiceState(
                 isScannable: isScannable,
                 statusText: unavailableText,
-                notification: notification
+                notification: notification,
+                live: live
             )
         )
     }
 }
+
+
+enum StationObservationClock {
+    static func observedAt(
+        capturedAt: String?, httpDate: String?, httpAge: String?, receivedAt: Date
+    ) -> Date? {
+        guard let capturedAt, let captured = VehicleDateParser.parse(capturedAt), let httpDate
+        else { return nil }
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.timeZone = TimeZone(secondsFromGMT: 0)
+        clock.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        clock.isLenient = false
+        guard let server = clock.date(from: httpDate) else { return nil }
+        let elapsed = server.timeIntervalSince(captured)
+        guard elapsed >= -5 else { return nil }
+        let transportAge: TimeInterval
+        if let httpAge {
+            guard let age = UInt(httpAge.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+            transportAge = TimeInterval(age)
+        } else {
+            transportAge = 0
+        }
+        return receivedAt.addingTimeInterval(-max(0, elapsed) - transportAge)
+    }
+}
+
+struct StationLiveSummary: Hashable, Sendable {
+    enum Service: String, Sendable {
+        case open = "营业中", busy = "繁忙", closed = "暂不可换电", unknown = "状态未知"
+    }
+    let stationID: String
+    let stationName: String
+    let observed: Date?
+    let service: Service
+    let reason: String?
+    let notice: String?
+    let queue: Int?
+    let navigating: Int?
+    let ready: Int?
+    let breakdown: String
+    var title: String { reason ?? service.rawValue }
+    func expired(at now: Date) -> Bool {
+        guard let observed else { return true }
+        let age = now.timeIntervalSince(observed)
+        return age < 0 || age >= 90
+    }
+    var queueText: String {
+        guard service != .closed else { return "排队 —" }
+        return queue.map { "排队 \($0) 辆" } ?? "排队未知"
+    }
+    var navigationText: String? {
+        guard service != .closed else { return nil }
+        return navigating.map { "导航中 \($0) 辆" }
+    }
+}
+
+extension NearestStationLive {
+    struct QueueInfo: Decodable, Sendable {
+        let vehiclesAhead: Int?
+        let navigationCount: Int?
+        enum CodingKeys: String, CodingKey {
+            case vehiclesAhead = "vehicles_ahead"
+            case navigationCount = "navigation_count"
+        }
+    }
+
+    func summary() -> StationLiveSummary {
+        let negative = (statusTags ?? []).filter { $0.type?.lowercased() == "negative" }
+        let reason = negative.compactMap { tag -> String? in
+            let text = tag.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }.first ?? (negative.isEmpty ? nil : "暂不可换电")
+        let line = queue?.vehiclesAhead.flatMap { $0 >= 0 ? $0 : nil }
+        let navigating = queue?.navigationCount.flatMap { $0 >= 0 ? $0 : nil }
+        let state: StationLiveSummary.Service
+        if reason != nil || isScannable == false { state = .closed }
+        else if isScannable != true { state = .unknown }
+        else { state = (line ?? 0) > 0 ? .busy : .open }
+        var counts = [Int: Int]()
+        var incomplete = false
+        for battery in batteryReadiness {
+            if battery.batteryOccupied == true { continue }
+            guard battery.batteryOccupied == false, let soc = battery.progressPercent,
+                  (0...100).contains(soc) else { incomplete = true; continue }
+            guard soc >= 92 else { continue }
+            let capacity = battery.capacityKwh.flatMap { [60,70,75,85,100,102,150].contains($0) ? Int($0) : nil } ?? 0
+            counts[capacity, default: 0] += 1
+        }
+        let total = counts.values.reduce(0,+)
+        var groups = [60,70,75,85,100,102,150,0].compactMap { capacity -> String? in
+            guard let count = counts[capacity] else { return nil }
+            let name = capacity == 0 ? "容量未知" : "\(capacity) 度"
+            return "\(name) × \(count)"
+        }
+        if incomplete && total > 0 { groups.append("部分未知") }
+        let available: Int? = state == .closed || state == .unknown || batteryReadiness.isEmpty || (incomplete && total == 0) ? nil : total
+        let caption = state == .closed ? "暂停服务" : (available == nil ? "可用电池未知" :
+            (total == 0 ? "暂无可用电池" : "可用 " + groups.joined(separator: "  ·  ")))
+        return StationLiveSummary(stationID: stationID, stationName: stationName, observed: observedAt, service: state,
+                                  reason: reason, notice: notification, queue: line, navigating: navigating,
+                                  ready: available, breakdown: caption)
+    }
+}
+
 
 enum BackendClientError: LocalizedError, Equatable {
     case invalidBaseURL
@@ -1213,9 +1327,45 @@ struct DailyCheckInOutcome: Decodable, Equatable, Sendable {
     }
 }
 
+struct StationViewport: Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let latitudeDelta: Double
+    let longitudeDelta: Double
+    let zoomLevel: Int
+    let screenRatio: Double
+}
+
 struct NearbyStationsRequestPayload: Encodable, Sendable {
     let latitude: Double
     let longitude: Double
+    let latitudeDelta: Double?
+    let longitudeDelta: Double?
+    let zoomLevel: Int?
+    let screenRatio: Double?
+    let vehicleLatitude: Double?
+    let vehicleLongitude: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case latitude, longitude
+        case latitudeDelta = "latitude_delta"
+        case longitudeDelta = "longitude_delta"
+        case zoomLevel = "zoom_level"
+        case screenRatio = "screen_ratio"
+        case vehicleLatitude = "vehicle_latitude"
+        case vehicleLongitude = "vehicle_longitude"
+    }
+
+    init(latitude: Double, longitude: Double, viewport: StationViewport? = nil) {
+        self.latitude = viewport?.latitude ?? latitude
+        self.longitude = viewport?.longitude ?? longitude
+        latitudeDelta = viewport?.latitudeDelta
+        longitudeDelta = viewport?.longitudeDelta
+        zoomLevel = viewport?.zoomLevel
+        screenRatio = viewport?.screenRatio
+        vehicleLatitude = viewport == nil ? nil : latitude
+        vehicleLongitude = viewport == nil ? nil : longitude
+    }
 }
 
 struct NearbyStation: Decodable, Equatable, Identifiable, Sendable {
@@ -2200,14 +2350,50 @@ struct BackendClient: Sendable {
         try await fetch(path: "api/v1/stations/\(id)/live")
     }
 
-    func fetchNearestStationLive() async throws -> NearestStationLive {
-        try await fetch(path: "api/v1/stations/nearest")
+    private func stationReading(path: String, preview: Bool) async throws -> NearestStationLive {
+        var request = makeRequest(path: path)
+        if preview { request.timeoutInterval = 9 }
+        let (data, response) = try await session.data(for: request)
+        var reading: NearestStationLive = try decode(data: data, response: response)
+        let http = response as? HTTPURLResponse
+        reading.observedAt = StationObservationClock.observedAt(
+            capturedAt: reading.capturedAt,
+            httpDate: http?.value(forHTTPHeaderField: "Date"),
+            httpAge: http?.value(forHTTPHeaderField: "Age"),
+            receivedAt: Date()
+        )
+        return reading
     }
 
-    /// Full live data of one station, queried by the backend.
-    func fetchStationLiveDetails(id: String) async throws -> NearestStationLive {
-        try await fetch(path: "api/v1/stations/\(id)/live")
+    func fetchNearestStationLive() async throws -> NearestStationLive {
+        try await stationReading(path: "api/v1/stations/nearest", preview: false)
     }
+
+    func setStationRegion(_ code: String) async throws {
+        guard code.utf8.count == 2, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            throw BackendClientError.invalidResponse
+        }
+        var request = makeRequest(path: "api/v1/stations/directory-region")
+        request.httpMethod = "PUT"
+        request.timeoutInterval = 10
+        request.httpBody = Data(code.utf8)
+        request.setValue("text/plain", forHTTPHeaderField: "Content-Type")
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, [201, 204].contains(http.statusCode) else {
+            throw BackendClientError.invalidResponse
+        }
+    }
+
+    func fetchStationLiveDetails(id: String, preview: Bool = false) async throws -> NearestStationLive {
+        guard id.hasPrefix("PS-NIO-"), (8...128).contains(id.utf8.count),
+              id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95 })
+        else { throw BackendClientError.invalidResponse }
+        let suffix = preview ? "?preview=1" : ""
+        let result = try await stationReading(path: "api/v1/stations/\(id)/live" + suffix, preview: preview)
+        guard result.stationID == id else { throw BackendClientError.invalidResponse }
+        return result
+    }
+
 
     func fetchVehicleTrips(count: Int = 20) async throws -> VehicleTripPage {
         try await fetch(path: "api/v1/vehicle/trips?count=\(min(max(count, 1), 100))")
@@ -2252,7 +2438,7 @@ struct BackendClient: Sendable {
         return try decode(data: data, response: response)
     }
 
-    func makeNearbyStationsRequest(latitude: Double, longitude: Double) throws -> URLRequest {
+    func makeNearbyStationsRequest(latitude: Double, longitude: Double, viewport: StationViewport? = nil) throws -> URLRequest {
         guard latitude.isFinite, longitude.isFinite,
               (-90.0...90.0).contains(latitude),
               (-180.0...180.0).contains(longitude) else {
@@ -2266,13 +2452,13 @@ struct BackendClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(
-            NearbyStationsRequestPayload(latitude: latitude, longitude: longitude)
+            NearbyStationsRequestPayload(latitude: latitude, longitude: longitude, viewport: viewport)
         )
         return request
     }
 
-    func fetchNearbyStations(latitude: Double, longitude: Double) async throws -> NearbyStationResult {
-        let request = try makeNearbyStationsRequest(latitude: latitude, longitude: longitude)
+    func fetchNearbyStations(latitude: Double, longitude: Double, viewport: StationViewport? = nil) async throws -> NearbyStationResult {
+        let request = try makeNearbyStationsRequest(latitude: latitude, longitude: longitude, viewport: viewport)
         let (data, response) = try await session.data(for: request)
         return try decode(data: data, response: response)
     }

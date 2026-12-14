@@ -1967,6 +1967,9 @@ impl Store {
         search: Option<&str>,
     ) -> Result<Vec<SwapStation>, StoreError> {
         let search = search.map(str::trim).filter(|value| !value.is_empty());
+        let alias = search
+            .map(|q| q.trim_end_matches("换电站").replace([' ', '县', '区'], ""))
+            .filter(|q| q.chars().count() >= 2);
         db::query_as::<SwapStationRow>(
             r#"SELECT * FROM swap_stations
                WHERE ? IS NULL
@@ -1974,6 +1977,7 @@ impl Store {
                   OR POSITION(LOWER(?) IN LOWER(station_name)) > 0
                   OR POSITION(LOWER(?) IN LOWER(COALESCE(station_address, ''))) > 0
                   OR POSITION(LOWER(?) IN LOWER(COALESCE(operator_name, ''))) > 0
+                  OR POSITION(LOWER(?) IN LOWER(TRANSLATE(COALESCE(station_address,'') || ' ' || station_name, ' 县区', ''))) > 0
                ORDER BY last_seen_at DESC, station_id LIMIT ? OFFSET ?"#,
         )
         .bind(search)
@@ -1981,6 +1985,7 @@ impl Store {
         .bind(search)
         .bind(search)
         .bind(search)
+        .bind(alias.as_deref())
         .bind(limit as i64)
         .bind(offset as i64)
         .fetch_all(&self.pool)
@@ -1988,6 +1993,21 @@ impl Store {
         .into_iter()
         .map(swap_station_from_row)
         .collect()
+    }
+
+    pub async fn stations_in_bounds(
+        &self,
+        lat: f64,
+        lon: f64,
+        height: f64,
+        width: f64,
+    ) -> Result<Vec<SwapStation>, StoreError> {
+        db::query_as::<SwapStationRow>(
+            "SELECT * FROM swap_stations WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? ORDER BY last_seen_at DESC LIMIT 300"
+        )
+        .bind(lat-height/2.0).bind(lat+height/2.0)
+        .bind(lon-width/2.0).bind(lon+width/2.0)
+        .fetch_all(&self.pool).await?.into_iter().map(swap_station_from_row).collect()
     }
 
     pub async fn upsert_searched_swap_station(

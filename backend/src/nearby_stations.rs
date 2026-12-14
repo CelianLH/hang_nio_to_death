@@ -17,8 +17,8 @@ use crate::{
     route_estimate::{straight_line_km, valid_coordinate},
 };
 
-const CAPTURED_ZOOM_LEVEL: u8 = 14;
-const CAPTURED_SCREEN_RATIO: f64 = 1.4586666666666666;
+pub(crate) const CAPTURED_ZOOM_LEVEL: u8 = 14;
+pub(crate) const CAPTURED_SCREEN_RATIO: f64 = 1.4586666666666666;
 
 #[derive(Clone)]
 pub struct NioNearbyStationClient {
@@ -98,10 +98,34 @@ impl NioNearbyStationClient {
         latitude: f64,
         longitude: f64,
     ) -> Result<NearbyStationResult, NearbyError> {
+        self.search_view(
+            (latitude, longitude),
+            (latitude, longitude),
+            CAPTURED_ZOOM_LEVEL,
+            CAPTURED_SCREEN_RATIO,
+        )
+        .await
+    }
+
+    pub async fn search_view(
+        &self,
+        (latitude, longitude): (f64, f64),
+        vehicle: (f64, f64),
+        zoom: u8,
+        ratio: f64,
+    ) -> Result<NearbyStationResult, NearbyError> {
         if !valid_coordinate(latitude, longitude) {
             return Err(NearbyError::InvalidCoordinates);
         }
-        let body = request_body(&self.profile, &self.model_type, latitude, longitude);
+        let body = request_body(
+            &self.profile,
+            &self.model_type,
+            latitude,
+            longitude,
+            vehicle,
+            zoom,
+            ratio,
+        );
         let body = serde_json::to_string(&body).map_err(|_| NearbyError::InvalidResponse)?;
         let query = vec![
             ("app_id".to_owned(), self.profile.app_id.clone()),
@@ -165,26 +189,37 @@ impl NioNearbyStationClient {
             _ => return Err(NearbyError::InvalidResponse),
         };
         let fetched_at = Utc::now();
-        Ok(parse_result(&data, latitude, longitude, fetched_at))
+        let mut result = parse_result(&data, latitude, longitude, fetched_at);
+        result.viewport_zoom_level = zoom;
+        result.viewport_screen_ratio = ratio;
+        Ok(result)
     }
 }
 
-fn request_body(profile: &VehicleConfig, model_type: &str, latitude: f64, longitude: f64) -> Value {
+fn request_body(
+    profile: &VehicleConfig,
+    model_type: &str,
+    latitude: f64,
+    longitude: f64,
+    vehicle: (f64, f64),
+    zoom: u8,
+    ratio: f64,
+) -> Value {
     json!({
         "latitude": latitude,
         "longitude": longitude,
         "recall_latitude": latitude,
         "recall_longitude": longitude,
-        "zoom_level": CAPTURED_ZOOM_LEVEL,
-        "screen_ratio": CAPTURED_SCREEN_RATIO,
+        "zoom_level": zoom,
+        "screen_ratio": ratio,
         "with_recall": true,
         "filter": {"resource_types": "PS"},
         "vehicle_info": {
             "vehicle_id": profile.vehicle_id,
             "model_type": model_type,
             "model_type_year": "G1.2",
-            "vehicle_latitude": latitude,
-            "vehicle_longitude": longitude
+            "vehicle_latitude": vehicle.0,
+            "vehicle_longitude": vehicle.1
         }
     })
 }
@@ -282,7 +317,10 @@ fn parse_result(
             .entry(id.to_owned())
             .or_insert_with(|| NearbyStation {
                 station_id: id.to_owned(),
-                name: names.get(id).cloned(),
+                name: names
+                    .get(id)
+                    .cloned()
+                    .or_else(|| pin.get("name").and_then(Value::as_str).map(str::to_owned)),
                 latitude: station_latitude,
                 longitude: station_longitude,
                 straight_line_distance_km: (distance * 10.0).round() / 10.0,

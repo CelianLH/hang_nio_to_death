@@ -5,7 +5,7 @@ struct CardView: View {
 
     private var statusColor: Color {
         switch batteryModel.status {
-        case .occupied: return .secondary
+        case .unknown, .occupied: return .secondary
         case .ready: return AppPalette.green
         case .charging: return AppPalette.amber
         }
@@ -13,6 +13,7 @@ struct CardView: View {
 
     private var statusIcon: String {
         switch batteryModel.status {
+        case .unknown: return "questionmark.circle"
         case .occupied: return "car.fill"
         case .ready: return "bolt.fill"
         case .charging: return "battery.75percent"
@@ -30,7 +31,7 @@ struct CardView: View {
                             .strokeBorder(statusColor.opacity(0.18), lineWidth: 1)
                     }
                 VStack(spacing: 1) {
-                    Text("\(batteryModel.slotID)")
+                    Text(batteryModel.slotID > 0 ? String(batteryModel.slotID) : "—")
                         .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
                         .foregroundStyle(statusColor)
                     Text("号仓")
@@ -60,7 +61,7 @@ struct CardView: View {
                             .fill(statusColor.opacity(0.14))
                         Capsule()
                             .fill(statusColor)
-                            .frame(width: max(6, proxy.size.width * min(max(batteryModel.progressFraction, 0), 1)))
+                            .frame(width: batteryModel.progressKnown ? max(6, proxy.size.width * min(max(batteryModel.progressFraction, 0), 1)) : 0)
                     }
                 }
                 .frame(height: 7)
@@ -86,7 +87,7 @@ struct CardView: View {
         }
         .nioCard(cornerRadius: 20, padding: 16)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(batteryModel.slotID) 号仓，\(batteryModel.batteryType)，\(batteryModel.status.rawValue)，电量 \(batteryModel.progressText)")
+        .accessibilityLabel("\(batteryModel.slotID > 0 ? "\(batteryModel.slotID) 号仓" : "仓位未知")，\(batteryModel.batteryType)，\(batteryModel.status.rawValue)，电量 \(batteryModel.progressText)")
     }
 }
 

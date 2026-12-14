@@ -168,6 +168,7 @@ pub struct SwapStation {
 
 #[derive(Debug, Serialize)]
 pub struct SwapStationPage {
+    pub source: &'static str,
     pub items: Vec<SwapStation>,
     pub limit: u32,
     pub offset: u32,

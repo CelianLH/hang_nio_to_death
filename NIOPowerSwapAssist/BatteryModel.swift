@@ -2,6 +2,7 @@ import Foundation
 
 struct BatteryModel: Identifiable, Hashable {
     enum Status: String {
+        case unknown = "状态未知"
         case occupied = "使用中"
         case ready = "可换电"
         case charging = "充电中"
@@ -14,9 +15,12 @@ struct BatteryModel: Identifiable, Hashable {
     let isOccupied: Bool
     let manufactureDate: String?
     let slotID: Int
+    var readinessKnown = true
+    var progressKnown = true
 
     var status: Status {
         if isOccupied { return .occupied }
+        if !readinessKnown || !progressKnown { return .unknown }
         return chargingProgress >= 92 ? .ready : .charging
     }
 
@@ -25,7 +29,7 @@ struct BatteryModel: Identifiable, Hashable {
     }
 
     var progressText: String {
-        "\(Int(chargingProgress.rounded()))%"
+        progressKnown ? "\(Int(chargingProgress.rounded()))%" : "—"
     }
 
     var groupName: String {
@@ -195,8 +199,12 @@ struct StationServiceState: Hashable {
     let statusText: String?
     let notification: String?
 
+    var live: StationLiveSummary? = nil
+    var unavailableLabel: String {
+        statusText ?? (isScannable == nil ? "状态未知" : "暂不可换电")
+    }
     var allowsSwap: Bool {
-        isScannable != false && statusText == nil
+        isScannable == true && statusText == nil
     }
 }
 

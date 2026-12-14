@@ -1,7 +1,7 @@
 //! Explicit one-call NIO swap ordering.
 //!
-//! The API handler resolves the station coordinates from the encrypted station
-//! detail endpoint. This client then performs `/swap/scan` followed by exactly
+//! Before scanning, the client verifies live eligibility and coordinates for the
+//! confirmed station under the existing single-flight gate, then sends at most
 //! one `POST /swap`. No upstream request is retried.
 //!
 //! Request shapes follow the domestic 6.9.6 flow (`nioapp-powerswap-cn` H5
@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::{
     brand::BrandProfile,
     config::VehicleConfig,
-    provider::{StationCoordinates, decrypt_payload_with},
+    provider::{NioStationProvider, StationCoordinates, decrypt_payload_with},
 };
 
 const SCAN_PATH: &str = "/app/api/pe/v1/swap/scan";
@@ -56,6 +56,10 @@ pub enum SwapOrderError {
     Request(#[source] reqwest::Error),
     #[error("NIO swap-order endpoint returned HTTP {0}")]
     HttpStatus(StatusCode),
+    #[error("换电站状态未能核实，请刷新站点后重新确认。")]
+    StationPreflight(#[source] crate::provider::ProviderError),
+    #[error("换电站状态已过期，请刷新站点后重新确认。")]
+    StationPreflightExpired,
     #[error("NIO swap-order endpoint returned invalid JSON")]
     InvalidJson(#[source] reqwest::Error),
     #[error("NIO swap-order response was invalid")]
@@ -165,9 +169,9 @@ impl SwapOrderRuntime {
     pub async fn create(
         &self,
         input: CreateSwapOrderInput,
-        coordinates: StationCoordinates,
+        provider: &NioStationProvider,
     ) -> Result<CreateSwapOrderOutcome, SwapOrderError> {
-        self.client.create(input, coordinates).await
+        self.client.create(input, provider).await
     }
 }
 
@@ -175,7 +179,7 @@ impl SwapOrderClient {
     async fn create(
         &self,
         input: CreateSwapOrderInput,
-        coordinates: StationCoordinates,
+        provider: &NioStationProvider,
     ) -> Result<CreateSwapOrderOutcome, SwapOrderError> {
         if input.confirmation != "CREATE SWAP ORDER" {
             return Err(SwapOrderError::InvalidInput(
@@ -183,10 +187,14 @@ impl SwapOrderClient {
             ));
         }
         validate_station_id(&input.station_id)?;
-        validate_coordinates(coordinates)?;
-
         let station_id = input.station_id;
         let _guard = self.gate.lock().await;
+        let observation = provider
+            .fetch_order_station(&station_id)
+            .await
+            .map_err(SwapOrderError::StationPreflight)?;
+        let coordinates = observation.coordinates;
+        validate_coordinates(coordinates)?;
 
         let scan_form = build_scan_form(&station_id, &self.profile.vehicle_id);
         let scan_envelope = self.post_form_once(SCAN_PATH, &scan_form).await?;
@@ -200,6 +208,9 @@ impl SwapOrderClient {
             &self.model_type_year,
             self.target_battery_cap_level,
         );
+        if !observation.is_fresh(Utc::now()) {
+            return Err(SwapOrderError::StationPreflightExpired);
+        }
         let envelope = self.post_form_once(CREATE_PATH, &create_form).await?;
         let request_id = envelope.request_id.clone();
         let server_time = envelope.server_time;
