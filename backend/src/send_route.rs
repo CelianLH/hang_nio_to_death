@@ -452,10 +452,11 @@ struct UpstreamPlanSummary {
 
 impl UpstreamPlanSummary {
     fn energy_input(&self) -> Option<PlannedRouteEnergyInput> {
-        // energymap-multi reports metres and driving minutes. Keep fractional metres
-        // and exclude charging time; never parse (possibly localized) labels.
+        // A live energymap-multi response reports metres and driving seconds
+        // (e.g. 19,468 m and 1,755 s). Exclude charging time and pass the
+        // numeric duration through without parsing localized display strings.
         let distance_m = self.drive_distance?;
-        let duration_s = i64::from(self.plan_driver_duration?) * 60;
+        let duration_s = i64::from(self.plan_driver_duration?);
         crate::power_forecast::valid_route_totals(distance_m, duration_s as f64).then_some(
             PlannedRouteEnergyInput {
                 distance_m,
@@ -1896,6 +1897,26 @@ mod tests {
     }
 
     #[test]
+    fn energy_input_keeps_live_driving_seconds_without_counting_charging() {
+        for (distance, driving, charging) in [
+            (19_468, 1_755, 420),
+            (19_001, 1_785, 420),
+            (550_000, 19_800, 1_800),
+        ] {
+            let payload = json!({
+                "drive_distance": distance,
+                "plan_driver_duration": driving,
+                "plan_charge_duration": charging,
+                "total_route_duration": driving + charging
+            });
+            let summary: UpstreamPlanSummary = serde_json::from_value(payload).unwrap();
+            let energy = summary.energy_input().unwrap();
+            assert_eq!(energy.distance_m, f64::from(distance));
+            assert_eq!(energy.duration_s, i64::from(driving));
+        }
+    }
+
+    #[test]
     fn energy_input_requires_both_numeric_fields_and_plausible_units() {
         for raw in [
             json!({"drive_distance": 1000, "plan_drive_duration_desc": "1分钟"}),
@@ -1924,7 +1945,7 @@ mod tests {
                             "tag_desc": "换电优先",
                             "drive_distance": 325400.6,
                             "drive_distance_desc": "325公里",
-                            "plan_driver_duration": 210,
+                            "plan_driver_duration": 12600,
                             "plan_drive_duration_desc": "3小时30分",
                             "plan_duration_desc": "3小时40分",
                             "plan_charge_count": 2,
@@ -2046,7 +2067,7 @@ mod tests {
         assert_eq!(upstream_val["route_id"], "nio-route-998877");
         assert_eq!(upstream_val["vehicle"]["vehicle_id"], "veh-bound-123");
         assert_eq!(upstream_val["vehicle"]["location"], "117.7,39.01");
-        assert_eq!(upstream_val["driver"]["route_driver_duration"], 210);
+        assert_eq!(upstream_val["driver"]["route_driver_duration"], 12600);
         assert_eq!(upstream_val["driver"]["charge_times"], 2);
         assert_eq!(upstream_val["driver"]["route_distance"], 325400);
         assert!(upstream_val.get("energy_input").is_none());
@@ -2109,7 +2130,7 @@ mod tests {
                             "tag_desc": "换电优先",
                             "drive_distance": 325400.0,
                             "drive_distance_desc": "325公里",
-                            "plan_driver_duration": 210,
+                            "plan_driver_duration": 12600,
                             "plan_drive_duration_desc": "3小时30分",
                             "plan_duration_desc": "3小时40分",
                             "plan_charge_count": 2,
@@ -2211,7 +2232,7 @@ mod tests {
 
         // Driver and summary reflect pure driving time and only kept user energy stops.
         assert_eq!(upstream_val["driver"]["charge_times"], 1);
-        assert_eq!(upstream_val["driver"]["route_driver_duration"], 210);
+        assert_eq!(upstream_val["driver"]["route_driver_duration"], 12600);
         assert_eq!(plan.option.plan_duration_desc.as_deref(), Some("3小时30分"));
         assert_eq!(plan.option.energy_input.as_ref().unwrap().duration_s, 12600);
         assert_eq!(plan.option.charge_stations.len(), 1);
