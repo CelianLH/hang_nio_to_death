@@ -7,6 +7,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		FB5A4C630000000000000052 /* PowerForecastInteractionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5A4C630000000000000051 /* PowerForecastInteractionTests.swift */; };
+		FB5A4C630000000000000042 /* PowerForecastNetworkTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5A4C630000000000000041 /* PowerForecastNetworkTests.swift */; };
+		FB5A4C630000000000000032 /* PowerForecastVehicleSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5A4C630000000000000031 /* PowerForecastVehicleSettingsTests.swift */; };
+		FB5A4C630000000000000022 /* PowerForecastVehicleSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5A4C630000000000000021 /* PowerForecastVehicleSettings.swift */; };
+		FB5A4C630000000000000012 /* PowerForecastSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB5A4C630000000000000011 /* PowerForecastSheet.swift */; };
 		A17C0DE72F7A000200000001 /* NIOPowerSwapAssistWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A17C0DE72F7A000200000004 /* NIOPowerSwapAssistWidget.swift */; };
 		A17C0DE72F7A000200000002 /* NIOPowerSwapAssistWidgetExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A17C0DE72F7A000200000007 /* NIOPowerSwapAssistWidgetExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		2CF9A15DAA773CC8C4AA5174 /* Pods_NIOPowerSwapAssistTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8D7A6355FB780E7584FE8808 /* Pods_NIOPowerSwapAssistTests.framework */; };
@@ -166,6 +171,11 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		FB5A4C630000000000000051 /* PowerForecastInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerForecastInteractionTests.swift; sourceTree = "<group>"; };
+		FB5A4C630000000000000041 /* PowerForecastNetworkTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerForecastNetworkTests.swift; sourceTree = "<group>"; };
+		FB5A4C630000000000000031 /* PowerForecastVehicleSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerForecastVehicleSettingsTests.swift; sourceTree = "<group>"; };
+		FB5A4C630000000000000021 /* PowerForecastVehicleSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerForecastVehicleSettings.swift; sourceTree = "<group>"; };
+		FB5A4C630000000000000011 /* PowerForecastSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerForecastSheet.swift; sourceTree = "<group>"; };
 		A17C0DE72F7A000200000004 /* NIOPowerSwapAssistWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NIOPowerSwapAssistWidget.swift; sourceTree = "<group>"; };
 		A17C0DE72F7A000200000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A17C0DE72F7A000200000006 /* NIOPowerSwapAssistWidget.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = NIOPowerSwapAssistWidget.entitlements; sourceTree = "<group>"; };
@@ -394,6 +404,8 @@
 				C38B0E100000000000000006 /* TemporaryBackendTLS.swift */,
 				D49C1F200000000000000003 /* VehicleLiveActivityManager.swift */,
 				D49C1F200000000000000004 /* SendRouteToVehicleSheet.swift */,
+				FB5A4C630000000000000021 /* PowerForecastVehicleSettings.swift */,
+				FB5A4C630000000000000011 /* PowerForecastSheet.swift */,
 				E5AD20300000000000000002 /* TVPairingSender.swift */,
 			);
 			path = NIOPowerSwapAssist;
@@ -485,6 +497,9 @@
 			isa = PBXGroup;
 			children = (
 				89A869AF2D267EBD001A7227 /* NIOPowerSwapAssistTests.swift */,
+				FB5A4C630000000000000031 /* PowerForecastVehicleSettingsTests.swift */,
+				FB5A4C630000000000000041 /* PowerForecastNetworkTests.swift */,
+				FB5A4C630000000000000051 /* PowerForecastInteractionTests.swift */,
 			);
 			path = NIOPowerSwapAssistTests;
 			sourceTree = "<group>";
@@ -922,6 +937,8 @@
 				D49C1F200000000000000014 /* NIOVehicleLiveActivity.swift in Sources */,
 				D49C1F200000000000000015 /* VehicleLiveActivityManager.swift in Sources */,
 				D49C1F200000000000000016 /* SendRouteToVehicleSheet.swift in Sources */,
+				FB5A4C630000000000000022 /* PowerForecastVehicleSettings.swift in Sources */,
+				FB5A4C630000000000000012 /* PowerForecastSheet.swift in Sources */,
 				E5AD20300000000000000021 /* TVPairingProtocol.swift in Sources */,
 				E5AD20300000000000000022 /* TVPairingSender.swift in Sources */,
 			);
@@ -932,6 +949,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				89A869B02D267EBD001A7227 /* NIOPowerSwapAssistTests.swift in Sources */,
+				FB5A4C630000000000000032 /* PowerForecastVehicleSettingsTests.swift in Sources */,
+				FB5A4C630000000000000042 /* PowerForecastNetworkTests.swift in Sources */,
+				FB5A4C630000000000000052 /* PowerForecastInteractionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

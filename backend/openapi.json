@@ -1033,6 +1033,65 @@
         ],
         "type": "object"
       },
+      "EnergyBreakdown": {
+        "description": "分项电量（kWh）。未知项为 null。",
+        "properties": {
+          "aero_kwh": {
+            "description": "空气阻力。",
+            "type": "number"
+          },
+          "cabin_kwh": {
+            "anyOf": [
+              {
+                "description": "座舱空调。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grade_kwh": {
+            "anyOf": [
+              {
+                "description": "坡度影响。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "other_kwh": {
+            "description": "其他负载。",
+            "type": "number"
+          },
+          "rolling_kwh": {
+            "description": "轮胎滚阻。",
+            "type": "number"
+          },
+          "signals_kwh": {
+            "anyOf": [
+              {
+                "description": "红绿灯影响。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "rolling_kwh",
+          "aero_kwh",
+          "grade_kwh",
+          "signals_kwh",
+          "cabin_kwh",
+          "other_kwh"
+        ],
+        "type": "object"
+      },
       "EnergyStats": {
         "description": "区间统计；known 字段只汇总有证据的记录，充电电量优先功率积分，缺功率时依据最近换上电池容量与 SOC 增量估算。",
         "properties": {
@@ -1207,6 +1266,245 @@
         "required": [
           "error",
           "message"
+        ],
+        "type": "object"
+      },
+      "ForecastRequest": {
+        "additionalProperties": false,
+        "description": "出发前情景参数。请求与路线标识均不可为空白或包含控制字符。",
+        "properties": {
+          "departure_at": {
+            "description": "带时区的出发时间，年份 2000–2100。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "本次试算的随机标识。",
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route": {
+            "$ref": "#/components/schemas/ForecastRoute"
+          },
+          "vehicle": {
+            "$ref": "#/components/schemas/VehicleSettings"
+          },
+          "weather": {
+            "$ref": "#/components/schemas/WeatherRequest"
+          }
+        },
+        "required": [
+          "request_id",
+          "departure_at",
+          "route",
+          "vehicle",
+          "weather"
+        ],
+        "type": "object"
+      },
+      "ForecastResponse": {
+        "description": "场景估算及上下界，非统计置信区间。保留请求标识和原始路线来源，不返回坐标。",
+        "properties": {
+          "breakdown": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnergyBreakdown"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "calibrated": {
+            "const": false,
+            "description": "当前物理估算未经个车标定。",
+            "type": "boolean"
+          },
+          "departure_at": {
+            "description": "出发时间。",
+            "format": "date-time",
+            "type": "string"
+          },
+          "estimate_kwh": {
+            "anyOf": [
+              {
+                "description": "预计耗电（kWh）；需要空调但气温未知时仅提供上下界。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "high_kwh": {
+            "anyOf": [
+              {
+                "description": "高耗情景（kWh）。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "low_kwh": {
+            "anyOf": [
+              {
+                "description": "低耗情景（kWh）。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missing_inputs": {
+            "description": "未提供或缺失的输入项。",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "description": "本次试算的随机标识。",
+            "maxLength": 96,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route_id": {
+            "anyOf": [
+              {
+                "description": "方案标识。",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "route_source": {
+            "description": "官方摘要或调用方提供的分段。",
+            "enum": [
+              "nio_summary",
+              "road_segments"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "description": "预估状态。",
+            "enum": [
+              "scenario_estimate",
+              "insufficient_data"
+            ],
+            "type": "string"
+          },
+          "temperature_c": {
+            "anyOf": [
+              {
+                "description": "气温（℃），缺失不按零度处理。",
+                "maximum": 70.0,
+                "minimum": -65.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "weather_fetched_at": {
+            "anyOf": [
+              {
+                "description": "本次获取天气的时间，不是预报发布时间。",
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "weather_source": {
+            "description": "温度来源。",
+            "enum": [
+              "manual",
+              "open_meteo",
+              "segment_input",
+              "unavailable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "route_id",
+          "departure_at",
+          "status",
+          "route_source",
+          "estimate_kwh",
+          "low_kwh",
+          "high_kwh",
+          "breakdown",
+          "weather_source",
+          "temperature_c",
+          "weather_fetched_at",
+          "missing_inputs",
+          "calibrated"
+        ],
+        "type": "object"
+      },
+      "ForecastRoute": {
+        "additionalProperties": false,
+        "description": "平均速度至多 250 km/h。摘要不含分段；分段的距离、时长合计与总值偏差分别不超过 1 米或 0.1%、1 秒或 0.1%（取较大值）。",
+        "properties": {
+          "distance_m": {
+            "description": "距离（米）。",
+            "maximum": 10000000.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "duration_s": {
+            "description": "驾驶时长（秒）。",
+            "maximum": 604800.0,
+            "minimum": 1.0,
+            "type": "number"
+          },
+          "route_id": {
+            "anyOf": [
+              {
+                "description": "方案标识。",
+                "maxLength": 512,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "segments": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RoadSegment"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "source": {
+            "description": "官方摘要或调用方提供的分段。",
+            "enum": [
+              "nio_summary",
+              "road_segments"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "distance_m",
+          "duration_s"
         ],
         "type": "object"
       },
@@ -2395,6 +2693,24 @@
         ],
         "type": "object"
       },
+      "PlannedRouteEnergyInput": {
+        "description": "官方规划的数值摘要，不解析本地化展示文案；任一值不明确时省略整个字段。",
+        "properties": {
+          "distance_m": {
+            "description": "路线总距离（米）。",
+            "type": "number"
+          },
+          "duration_s": {
+            "description": "纯驾驶时长（秒），不含补能停留。",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "distance_m",
+          "duration_s"
+        ],
+        "type": "object"
+      },
       "PlannedRouteOption": {
         "description": "单条加电规划方案，可直接传给发送接口。",
         "properties": {
@@ -2475,6 +2791,9 @@
               }
             ],
             "description": "发车机行程摘要。"
+          },
+          "energy_input": {
+            "$ref": "#/components/schemas/PlannedRouteEnergyInput"
           },
           "has_risk": {
             "anyOf": [
@@ -2960,6 +3279,105 @@
           "outcome",
           "snapshot_id",
           "message"
+        ],
+        "type": "object"
+      },
+      "RoadSegment": {
+        "additionalProperties": false,
+        "description": "沿途路段，按行驶顺序提供。只用规划时可得的数据。",
+        "properties": {
+          "distance_m": {
+            "description": "路段距离（米）。",
+            "maximum": 10000000.0,
+            "minimum": 0.01,
+            "type": "number"
+          },
+          "duration_s": {
+            "description": "路段驾驶时长（秒）。",
+            "maximum": 604800.0,
+            "minimum": 0.01,
+            "type": "number"
+          },
+          "elevation_delta_m": {
+            "anyOf": [
+              {
+                "description": "终点减起点海拔（米）；坡度绝对值不超过 25%。",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "heading_deg": {
+            "anyOf": [
+              {
+                "description": "行驶方向（度）。",
+                "maximum": 360.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headwind_kph": {
+            "anyOf": [
+              {
+                "description": "迎风分量（km/h），顺风为负。",
+                "maximum": 220.0,
+                "minimum": -220.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal_count": {
+            "anyOf": [
+              {
+                "description": "信号灯个数。",
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "speed_limit_kph": {
+            "anyOf": [
+              {
+                "description": "限速（km/h），不是预计速度。",
+                "maximum": 250.0,
+                "minimum": 1.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "temperature_c": {
+            "anyOf": [
+              {
+                "description": "气温（℃），缺失不按零度处理。",
+                "maximum": 70.0,
+                "minimum": -65.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "distance_m",
+          "duration_s"
         ],
         "type": "object"
       },
@@ -5349,6 +5767,121 @@
         ],
         "type": "object"
       },
+      "VehicleSettings": {
+        "additionalProperties": false,
+        "description": "用户设置的工况假设，不是车辆出厂参数或实测。开启制热的阈值须小于制冷阈值。",
+        "properties": {
+          "accessory_cd_area_m2": {
+            "description": "外挂配件增加的风阻面积（m²）。",
+            "maximum": 3.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "base_aux_kw": {
+            "description": "非空调辅助负载（kW）。",
+            "maximum": 20.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "cd_area_m2": {
+            "description": "基础风阻系数乘正面面积（m²）。",
+            "maximum": 5.0,
+            "minimum": 0.1,
+            "type": "number"
+          },
+          "climate_mode": {
+            "description": "空调模式。",
+            "enum": [
+              "auto",
+              "off",
+              "heat",
+              "cool"
+            ],
+            "type": "string"
+          },
+          "cool_above_c": {
+            "description": "高于此温度制冷（℃）。",
+            "maximum": 60.0,
+            "minimum": -25.0,
+            "type": "number"
+          },
+          "drive_efficiency": {
+            "description": "驱动效率。",
+            "maximum": 1.0,
+            "minimum": 0.3,
+            "type": "number"
+          },
+          "heat_below_c": {
+            "description": "低于此温度制热（℃）。",
+            "maximum": 55.0,
+            "minimum": -30.0,
+            "type": "number"
+          },
+          "mass_kg": {
+            "description": "车重（kg），不含载荷；含载荷不超过 8000 kg。",
+            "maximum": 8000.0,
+            "minimum": 300.0,
+            "type": "number"
+          },
+          "max_accepted_regen_kw": {
+            "description": "电池可接收的最大回收功率（kW）。",
+            "maximum": 400.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "parked_minutes": {
+            "anyOf": [
+              {
+                "description": "出发前停车时长（分钟）。",
+                "maximum": 1000000.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "payload_kg": {
+            "description": "乘员与行李等载荷（kg）。",
+            "maximum": 3000.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "preconditioned": {
+            "description": "出发前已预调温。",
+            "type": "boolean"
+          },
+          "regen_efficiency": {
+            "description": "回收效率。",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "rolling_coefficient": {
+            "description": "无量纲滚阻系数。",
+            "maximum": 0.06,
+            "minimum": 0.001,
+            "type": "number"
+          }
+        },
+        "required": [
+          "mass_kg",
+          "payload_kg",
+          "rolling_coefficient",
+          "cd_area_m2",
+          "accessory_cd_area_m2",
+          "drive_efficiency",
+          "regen_efficiency",
+          "max_accepted_regen_kw",
+          "base_aux_kw",
+          "climate_mode",
+          "heat_below_c",
+          "cool_above_c",
+          "preconditioned"
+        ],
+        "type": "object"
+      },
       "VehicleSnapshot": {
         "description": "车辆 GPS 采样；不能替代官方行程。",
         "properties": {
@@ -5895,6 +6428,71 @@
           "speed_kph",
           "power_consumption",
           "np_status"
+        ],
+        "type": "object"
+      },
+      "WeatherPoint": {
+        "additionalProperties": false,
+        "description": "用于气温查询。粗略经纬度、不含地址，偏移按时间升序且不超过路线时长。",
+        "properties": {
+          "latitude": {
+            "description": "纬度。",
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "type": "number"
+          },
+          "longitude": {
+            "description": "经度。",
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "type": "number"
+          },
+          "offset_s": {
+            "description": "距出发时刻的秒数。",
+            "maximum": 604800,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "latitude",
+          "longitude",
+          "offset_s"
+        ],
+        "type": "object"
+      },
+      "WeatherRequest": {
+        "additionalProperties": false,
+        "description": "手工温度优先。未授权时不传点；授权查询且未提供手工温度时提供 1–3 个沿线采样点。",
+        "properties": {
+          "fetch_weather": {
+            "description": "本次明确允许从第三方获取沿线气温。",
+            "type": "boolean"
+          },
+          "points": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/WeatherPoint"
+            },
+            "maxItems": 3,
+            "type": "array"
+          },
+          "temperature_c": {
+            "anyOf": [
+              {
+                "description": "气温（℃），缺失不按零度处理。",
+                "maximum": 70.0,
+                "minimum": -65.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "fetch_weather"
         ],
         "type": "object"
       }
@@ -8389,6 +8987,87 @@
         "summary": "车辆身份与图片地址",
         "tags": [
           "车辆"
+        ]
+      }
+    },
+    "/api/v1/vehicle/route/energy-preview": {
+      "post": {
+        "description": "只读试算，始终需要普通 API_KEY。仅读取提交的路线和车辆参数，不读车况、不发车机、不落库。仅在服务端开启天气、用户明确同意、无手工温度且空调未关闭时，向 Open-Meteo 查询粗略格点气温。天气不可用仍可试算。结果不是实测或补能承诺。",
+        "operationId": "previewRouteEnergy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForecastRequest"
+              }
+            }
+          },
+          "description": "最多 128 KiB；使用米、秒、摄氏度、kW、kWh。",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForecastResponse"
+                }
+              }
+            },
+            "description": "请求成功。"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "invalid_request：请求不是 JSON、字段未知或输入超出范围。"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "unauthorized：普通 API Key 缺失/不匹配。"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "departure_forecast_disabled：未启用 NIO_DEPARTURE_ENERGY_ENABLED。"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "payload_too_large：正文超过 128 KiB。"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "ApiKeyAuth": []
+          }
+        ],
+        "summary": "按选中路线估算出发前耗电（默认关闭）",
+        "tags": [
+          "行程"
         ]
       }
     },

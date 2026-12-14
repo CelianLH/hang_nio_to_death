@@ -6,6 +6,7 @@ mod daily_checkin;
 mod detector;
 mod diesel_query;
 mod events;
+mod forecast_weather;
 mod live_activity_push;
 mod models;
 mod nearby_stations;
@@ -15,6 +16,7 @@ mod openapi;
 mod pg_store;
 mod pin_secret;
 mod poller;
+mod power_forecast;
 mod provider;
 mod rewards;
 mod route_estimate;
@@ -235,9 +237,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(slug, _)| slug != "default")
         .collect();
     info!(address = %bind_addr, tenants = scoped.len() + 1, "NIO swap history backend listening");
+    let departure_forecast = api::DepartureForecastEnabled::from_env();
     HttpServer::new(move || {
         let mut app = App::new()
             .app_data(default_state.clone())
+            .app_data(departure_forecast)
             .app_data(web::Data::new(default_state.mcp_oauth.clone()))
             .app_data(api::json_config())
             .wrap(Logger::default())

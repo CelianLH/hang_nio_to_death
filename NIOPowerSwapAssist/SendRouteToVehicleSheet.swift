@@ -1248,6 +1248,9 @@ struct SendRouteToVehicleSheet: View {
                                 .foregroundStyle(.orange)
                         }
 
+                        PowerForecastEntry(plan: plan, planRequestID: plannedOutcome?.requestID, viewModel: viewModel)
+                            .disabled(isSending || !viewModel.isConfigured)
+
                         // Prefer rich `card_steps` (includes per-stop charging/swap duration & SOC).
                         if !plan.steps.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
