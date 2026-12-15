@@ -590,6 +590,56 @@ pub fn document() -> Value {
     );
     add("/api/v1/vehicle/route/plan", "post", route_plan);
 
+    let mut inputs = operation(
+        "departureForecastInputs",
+        "读取已规划路线的出发前估算参数（默认关闭）",
+        "使用同一租户、同一组规划令牌及选中的方案 ID。需要普通 API_KEY、NIO_DEPARTURE_ENERGY_ENABLED 和 NIO_DEPARTURE_FORECAST_INPUTS_ENABLED。未确认坐标系不查地形和天气。每项查询另需服务端开关和本次明确同意。只读，不发车机、不写数据库。",
+        "行程",
+        "ForecastInputs",
+        true,
+    );
+    inputs["requestBody"] = request_body(
+        "InputsRequest",
+        "最多 8 KiB；只接受已有规划，不接受任意坐标、网址或外部路线。",
+    );
+    error(
+        &mut inputs,
+        "400",
+        "invalid_request：参数、时间或令牌格式无效。",
+    );
+    error(
+        &mut inputs,
+        "404",
+        "departure_inputs_disabled：未启用；forecast_plan_unavailable：规划过期、重启或被淘汰，或与当前租户和方案不匹配，请重新规划。",
+    );
+    error(&mut inputs, "413", "payload_too_large：正文超过 8 KiB。");
+    add("/api/v1/vehicle/route/forecast-inputs", "post", inputs);
+
+    let mut preview = operation(
+        "previewRouteEnergy",
+        "按选中路线估算出发前耗电（默认关闭）",
+        "只读试算，始终需要普通 API_KEY。仅读取提交的路线和车辆参数，不读车况、不发车机、不落库。仅在服务端开启天气、用户明确同意、无手工温度且空调未关闭时，向 Open-Meteo 查询粗略格点气温。天气不可用仍可试算。结果不是实测或补能承诺。",
+        "行程",
+        "ForecastResponse",
+        true,
+    );
+    preview["requestBody"] = request_body(
+        "ForecastRequest",
+        "最多 128 KiB；使用米、秒、摄氏度、kW、kWh。",
+    );
+    error(
+        &mut preview,
+        "400",
+        "invalid_request：请求不是 JSON、字段未知或输入超出范围。",
+    );
+    error(
+        &mut preview,
+        "404",
+        "departure_forecast_disabled：未启用 NIO_DEPARTURE_ENERGY_ENABLED。",
+    );
+    error(&mut preview, "413", "payload_too_large：正文超过 128 KiB。");
+    add("/api/v1/vehicle/route/energy-preview", "post", preview);
+
     let mut route_send = operation(
         "sendVehicleRoute",
         "发送导航路线/目的地到车机",
@@ -969,7 +1019,13 @@ fn operation(
     }
     if matches!(
         id,
-        "health" | "vehicleStatus" | "vehicleWidgetInfo" | "vehicleTrips" | "vehicleAction"
+        "health"
+            | "vehicleStatus"
+            | "vehicleWidgetInfo"
+            | "vehicleTrips"
+            | "vehicleAction"
+            | "previewRouteEnergy"
+            | "departureForecastInputs"
     ) {
         value["responses"].as_object_mut().unwrap().remove("500");
     }
@@ -1074,12 +1130,394 @@ fn object(description: &str, properties: &[(&str, Value)], required: Option<&[&s
     json!({"type":"object","description":description,"properties":fields,"required":required})
 }
 
+fn add_forecast_schemas(add: &mut impl FnMut(&str, Value)) {
+    fn input(description: &str, fields: &[(&str, Value)], optional: &[&str]) -> Value {
+        let required: Vec<_> = fields
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !optional.contains(name))
+            .collect();
+        let mut schema = object(description, fields, Some(&required));
+        schema["additionalProperties"] = json!(false);
+        schema
+    }
+    let range = |min: f64, max: f64, description: &str| json!({"type":"number", "minimum":min, "maximum":max, "description":description});
+    let temperature = || nullable(range(-65.0, 70.0, "气温（℃），缺失不按零度处理。"));
+    let source = || {
+        text_enum(
+            "官方摘要或调用方提供的分段。",
+            &["nio_summary", "road_segments"],
+        )
+    };
+    let request_id = || json!({"type":"string","minLength":1,"maxLength":96,"description":"本次试算的随机标识。"});
+    let route_id = || {
+        nullable(json!({"type":"string","minLength":1,"maxLength":512,"description":"方案标识。"}))
+    };
+    add(
+        "InputsRequest",
+        input(
+            "读取某条备选路线。令牌只在本租户短时有效；重复试算请使用新请求标识。",
+            &[
+                ("request_id", request_id()),
+                (
+                    "plan_token",
+                    json!({"type":"string","format":"uuid","description":"规划响应顶层 forecast_plan_token。"}),
+                ),
+                (
+                    "route_id",
+                    json!({"type":"string","minLength":1,"maxLength":512,"description":"用户选中的官方方案 ID。"}),
+                ),
+                (
+                    "departure_at",
+                    date_time("带时区的出发时间，年份 2000–2100。"),
+                ),
+                (
+                    "fetch_weather",
+                    boolean("本次同意向 Open-Meteo 发送至多三个保留一位小数的粗略格点，查询气温。"),
+                ),
+                (
+                    "fetch_terrain",
+                    json!({"type":"boolean","default":false,"description":"本次同意向 Copernicus DEM 服务请求沿线地形瓦片与字节范围。"}),
+                ),
+            ],
+            &["fetch_terrain"],
+        ),
+    );
+    add(
+        "ForecastInputs",
+        object(
+            "按已选路线返回只读输入。来源或覆盖不足时报告缺项，不返回坐标。没有有效分段时仅返回摘要及空数组。",
+            &[
+                ("request_id", request_id()),
+                ("route_id", text("官方方案标识。")),
+                ("departure_at", date_time("出发时间。")),
+                ("distance_m", number("官方规划距离（米）。")),
+                ("duration_s", integer("官方驾驶时长（秒），不含补能停留。")),
+                (
+                    "segments",
+                    json!({"type":"array","maxItems":256,"items":reference("InputSegment")}),
+                ),
+                (
+                    "missing_inputs",
+                    json!({"type":"array","items":{"type":"string"},"description":"缺失或不完整的输入，包括未提供的真实分段时长。"}),
+                ),
+                (
+                    "geometry_source",
+                    text_enum(
+                        "校正后的路线、仅官方步距或只有摘要。",
+                        &["nio_steps_wgs84", "nio_steps", "nio_summary"],
+                    ),
+                ),
+                (
+                    "coordinate_basis",
+                    text_enum(
+                        "仅显式配置允许坐标转换。近似逆算非官方测绘。",
+                        &[
+                            "unverified",
+                            "declared_wgs84",
+                            "configured_gcj02_inverse_approx",
+                        ],
+                    ),
+                ),
+                (
+                    "terrain_source",
+                    text_enum(
+                        "数字表面模型估算，非实测道路高程。",
+                        &["copernicus_dem", "unavailable"],
+                    ),
+                ),
+                (
+                    "weather_source",
+                    text_enum("气温来源。", &["open_meteo", "unavailable"]),
+                ),
+            ],
+            None,
+        ),
+    );
+    add(
+        "InputSegment",
+        object(
+            "上游步骤按顺序汇总。只提供有依据的信息，不从驾驶均速反推限速。",
+            &[
+                (
+                    "distance_m",
+                    number("分段距离（米）；小幅归一以符合规划总距离。"),
+                ),
+                ("duration_s", number("分段驾驶时长（秒）。")),
+                (
+                    "timing",
+                    text_enum(
+                        "当前均为按距离分摊，非上游分段 ETA。",
+                        &["planned", "allocated"],
+                    ),
+                ),
+                (
+                    "is_highway",
+                    nullable(boolean("上游明确给出的高速标识，同组冲突或缺失则未知。")),
+                ),
+                (
+                    "elevation_delta_m",
+                    nullable(number(
+                        "高程变化近似值（米）；短段、缺测、噪声或异常坡度时为空。",
+                    )),
+                ),
+                (
+                    "speed_limit_kph",
+                    nullable(number("限速（km/h），未知时为空。")),
+                ),
+                (
+                    "signal_count",
+                    nullable(integer("信号灯数量，未知时为空。")),
+                ),
+                ("weather", nullable(reference("InputWeather"))),
+            ],
+            None,
+        ),
+    );
+    add(
+        "InputWeather",
+        object(
+            "取距离预计经过时刻最近的整点预报；不向未采样路段外推。",
+            &[
+                (
+                    "valid_at",
+                    date_time("供应商返回的整点预报时刻，不是取数时刻或预报发布时间。"),
+                ),
+                ("temperature_c", range(-65.0, 70.0, "气温（℃）。")),
+                (
+                    "headwind_kph",
+                    nullable(number("沿行驶方向的迎风分量（km/h），未知时为空。")),
+                ),
+            ],
+            None,
+        ),
+    );
+    add(
+        "ForecastRequest",
+        input(
+            "出发前情景参数。请求与路线标识均不可为空白或包含控制字符。",
+            &[
+                ("request_id", request_id()),
+                (
+                    "departure_at",
+                    date_time("带时区的出发时间，年份 2000–2100。"),
+                ),
+                ("route", reference("ForecastRoute")),
+                ("vehicle", reference("VehicleSettings")),
+                ("weather", reference("WeatherRequest")),
+            ],
+            &[],
+        ),
+    );
+    add(
+        "ForecastRoute",
+        input(
+            "平均速度至多 250 km/h。摘要不含分段；分段的距离、时长合计与总值偏差分别不超过 1 米或 0.1%、1 秒或 0.1%（取较大值）。",
+            &[
+                ("route_id", route_id()),
+                ("source", source()),
+                ("distance_m", range(1.0, 10_000_000.0, "距离（米）。")),
+                ("duration_s", range(1.0, 604_800.0, "驾驶时长（秒）。")),
+                (
+                    "segments",
+                    json!({"type":"array","items":reference("RoadSegment"),"maxItems":256,"default":[]}),
+                ),
+            ],
+            &["route_id", "segments"],
+        ),
+    );
+    add(
+        "RoadSegment",
+        input(
+            "沿途路段，按行驶顺序提供。只用规划时可得的数据。",
+            &[
+                ("distance_m", range(0.01, 10_000_000.0, "路段距离（米）。")),
+                ("duration_s", range(0.01, 604_800.0, "路段驾驶时长（秒）。")),
+                (
+                    "speed_limit_kph",
+                    nullable(range(1.0, 250.0, "限速（km/h），不是预计速度。")),
+                ),
+                (
+                    "elevation_delta_m",
+                    nullable(number("终点减起点海拔（米）；坡度绝对值不超过 25%。")),
+                ),
+                (
+                    "heading_deg",
+                    nullable(range(0.0, 360.0, "行驶方向（度）。")),
+                ),
+                (
+                    "headwind_kph",
+                    nullable(range(-220.0, 220.0, "迎风分量（km/h），顺风为负。")),
+                ),
+                ("temperature_c", temperature()),
+                (
+                    "signal_count",
+                    nullable(
+                        json!({"type":"integer","minimum":0,"maximum":1000,"description":"信号灯个数。"}),
+                    ),
+                ),
+            ],
+            &[
+                "speed_limit_kph",
+                "elevation_delta_m",
+                "heading_deg",
+                "headwind_kph",
+                "temperature_c",
+                "signal_count",
+            ],
+        ),
+    );
+    add(
+        "VehicleSettings",
+        input(
+            "用户设置的工况假设，不是车辆出厂参数或实测。开启制热的阈值须小于制冷阈值。",
+            &[
+                (
+                    "mass_kg",
+                    range(
+                        300.0,
+                        8000.0,
+                        "车重（kg），不含载荷；含载荷不超过 8000 kg。",
+                    ),
+                ),
+                ("payload_kg", range(0.0, 3000.0, "乘员与行李等载荷（kg）。")),
+                (
+                    "rolling_coefficient",
+                    range(0.001, 0.06, "无量纲滚阻系数。"),
+                ),
+                (
+                    "cd_area_m2",
+                    range(0.1, 5.0, "基础风阻系数乘正面面积（m²）。"),
+                ),
+                (
+                    "accessory_cd_area_m2",
+                    range(0.0, 3.0, "外挂配件增加的风阻面积（m²）。"),
+                ),
+                ("drive_efficiency", range(0.3, 1.0, "驱动效率。")),
+                ("regen_efficiency", range(0.0, 1.0, "回收效率。")),
+                (
+                    "max_accepted_regen_kw",
+                    range(0.0, 400.0, "电池可接收的最大回收功率（kW）。"),
+                ),
+                ("base_aux_kw", range(0.0, 20.0, "非空调辅助负载（kW）。")),
+                (
+                    "climate_mode",
+                    text_enum("空调模式。", &["auto", "off", "heat", "cool"]),
+                ),
+                ("heat_below_c", range(-30.0, 55.0, "低于此温度制热（℃）。")),
+                ("cool_above_c", range(-25.0, 60.0, "高于此温度制冷（℃）。")),
+                (
+                    "parked_minutes",
+                    nullable(range(0.0, 1_000_000.0, "出发前停车时长（分钟）。")),
+                ),
+                ("preconditioned", boolean("出发前已预调温。")),
+            ],
+            &["parked_minutes"],
+        ),
+    );
+    add(
+        "WeatherRequest",
+        input(
+            "手工温度优先。未授权时不传点；授权查询且未提供手工温度时提供 1–3 个沿线采样点。",
+            &[
+                ("temperature_c", temperature()),
+                (
+                    "fetch_weather",
+                    boolean("本次明确允许从第三方获取沿线气温。"),
+                ),
+                (
+                    "points",
+                    json!({"type":"array","items":reference("WeatherPoint"),"maxItems":3,"default":[]}),
+                ),
+            ],
+            &["temperature_c", "points"],
+        ),
+    );
+    add(
+        "WeatherPoint",
+        input(
+            "用于气温查询。粗略经纬度、不含地址，偏移按时间升序且不超过路线时长。",
+            &[
+                ("latitude", range(-90.0, 90.0, "纬度。")),
+                ("longitude", range(-180.0, 180.0, "经度。")),
+                (
+                    "offset_s",
+                    json!({"type":"integer","minimum":0,"maximum":604800,"description":"距出发时刻的秒数。"}),
+                ),
+            ],
+            &[],
+        ),
+    );
+    add(
+        "ForecastResponse",
+        object(
+            "场景估算及上下界，非统计置信区间。保留请求标识和原始路线来源，不返回坐标。",
+            &[
+                ("request_id", request_id()),
+                ("route_id", route_id()),
+                ("departure_at", date_time("出发时间。")),
+                (
+                    "status",
+                    text_enum("预估状态。", &["scenario_estimate", "insufficient_data"]),
+                ),
+                ("route_source", source()),
+                (
+                    "estimate_kwh",
+                    nullable(number(
+                        "预计耗电（kWh）；需要空调但气温未知时仅提供上下界。",
+                    )),
+                ),
+                ("low_kwh", nullable(number("低耗情景（kWh）。"))),
+                ("high_kwh", nullable(number("高耗情景（kWh）。"))),
+                ("breakdown", nullable(reference("EnergyBreakdown"))),
+                (
+                    "weather_source",
+                    text_enum(
+                        "温度来源。",
+                        &["manual", "open_meteo", "segment_input", "unavailable"],
+                    ),
+                ),
+                ("temperature_c", temperature()),
+                (
+                    "weather_fetched_at",
+                    nullable(date_time("本次获取天气的时间，不是预报发布时间。")),
+                ),
+                (
+                    "missing_inputs",
+                    json!({"type":"array","items":{"type":"string"},"description":"未提供或缺失的输入项。"}),
+                ),
+                (
+                    "calibrated",
+                    json!({"type":"boolean","const":false,"description":"当前物理估算未经个车标定。"}),
+                ),
+            ],
+            None,
+        ),
+    );
+    add(
+        "EnergyBreakdown",
+        object(
+            "分项电量（kWh）。未知项为 null。",
+            &[
+                ("rolling_kwh", number("轮胎滚阻。")),
+                ("aero_kwh", number("空气阻力。")),
+                ("grade_kwh", nullable(number("坡度影响。"))),
+                ("signals_kwh", nullable(number("红绿灯影响。"))),
+                ("cabin_kwh", nullable(number("座舱空调。"))),
+                ("other_kwh", number("其他负载。")),
+            ],
+            None,
+        ),
+    );
+}
+
 fn schemas() -> Value {
     let mut schemas = Map::new();
     let mut add = |name: &str, schema: Value| {
         schemas.insert(name.to_owned(), schema);
     };
 
+    add_forecast_schemas(&mut add);
     add(
         "NioSmsInput",
         object(
@@ -3016,11 +3454,23 @@ fn schemas() -> Value {
         ),
     );
     add(
+        "PlannedRouteEnergyInput",
+        object(
+            "官方规划的数值摘要，不解析本地化展示文案；任一值不明确时省略整个字段。",
+            &[
+                ("distance_m", number("路线总距离（米）。")),
+                ("duration_s", integer("纯驾驶时长（秒），不含补能停留。")),
+            ],
+            None,
+        ),
+    );
+    add(
         "PlannedRouteOption",
         object(
             "单条加电规划方案，可直接传给发送接口。",
             &[
                 ("route_id", opt(text("官方规划路线 ID。"), "可选。")),
+                ("energy_input", reference("PlannedRouteEnergyInput")),
                 (
                     "tag_desc",
                     opt(text("方案标签（如 换电优先 / 推荐路线）。"), "可选。"),
@@ -3067,6 +3517,10 @@ fn schemas() -> Value {
         object(
             "加电路线规划响应。",
             &[
+                (
+                    "forecast_plan_token",
+                    json!({"type":"string","format":"uuid","description":"可选。仅启用路线输入且有可用方案时提供。同一租户内 10 分钟有效，服务重启或缓存淘汰会提前失效；仅用于按 route_id 读取估算输入。"}),
+                ),
                 ("request_id", opt(text("上游请求 ID。"), "可选。")),
                 ("server_time", opt(integer("上游服务端时间戳。"), "可选。")),
                 ("toast_msg", opt(text("上游提示文案。"), "可选。")),
@@ -3601,7 +4055,7 @@ mod tests {
             "VehicleTripTrack",
             "VehicleTripTrackPoint",
         ] {
-            let marker = format!("pub struct {name} {{");
+            let marker = format!("struct {name} {{");
             let body = source
                 .split_once(&marker)
                 .unwrap()
@@ -3630,9 +4084,30 @@ mod tests {
             );
         }
         let control = include_str!("vehicle_control.rs");
-        for name in ["ActionInput", "ActionOutcome"] {
-            let marker = format!("pub struct {name} {{");
-            let body = control
+        let forecast = include_str!("power_forecast.rs");
+        let routes = include_str!("send_route.rs");
+        let inputs = include_str!("departure_features.rs");
+        for (source, name) in [
+            (control, "ActionInput"),
+            (control, "ActionOutcome"),
+            (routes, "PlannedRouteEnergyInput"),
+            (routes, "PlannedRouteOption"),
+            (routes, "PlanRouteOutcome"),
+            (inputs, "InputsRequest"),
+            (inputs, "ForecastInputs"),
+            (inputs, "InputSegment"),
+            (inputs, "InputWeather"),
+            (forecast, "ForecastRequest"),
+            (forecast, "ForecastRoute"),
+            (forecast, "RoadSegment"),
+            (forecast, "VehicleSettings"),
+            (forecast, "WeatherRequest"),
+            (forecast, "WeatherPoint"),
+            (forecast, "ForecastResponse"),
+            (forecast, "EnergyBreakdown"),
+        ] {
+            let marker = format!("struct {name} {{");
+            let body = source
                 .split_once(&marker)
                 .unwrap()
                 .1
@@ -3705,6 +4180,19 @@ mod tests {
         ] {
             assert_eq!(spec["paths"][path]["get"]["security"], json!([]));
         }
+        let preview = &spec["paths"]["/api/v1/vehicle/route/energy-preview"]["post"];
+        assert_eq!(
+            preview["security"],
+            json!([{"BearerAuth":[]},{"ApiKeyAuth":[]}])
+        );
+        for status in ["200", "400", "401", "404", "413"] {
+            assert!(preview["responses"].get(status).is_some());
+        }
+        assert!(preview["responses"].get("500").is_none());
+        assert_eq!(
+            spec["components"]["schemas"]["ForecastRequest"]["additionalProperties"],
+            false
+        );
         let control = &spec["paths"]["/api/v1/vehicle/action"]["post"];
         for requirement in control["security"].as_array().unwrap() {
             assert!(requirement.get("VehicleControlKey").is_some());

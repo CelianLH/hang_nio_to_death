@@ -1456,6 +1456,23 @@ struct PlannedRouteStep: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Only authoritative, numeric driving data is eligible for an estimate. The
+/// display strings may be localized, rounded, or include time spent charging.
+struct PlannedRouteEnergyInput: Decodable, Equatable, Sendable {
+    let distanceM: Double
+    let durationS: Double
+
+    enum CodingKeys: String, CodingKey {
+        case distanceM = "distance_m"
+        case durationS = "duration_s"
+    }
+
+    var isUsable: Bool {
+        (1...10_000_000).contains(distanceM) && (1...604_800).contains(durationS)
+            && distanceM / durationS * 3.6 <= 250
+    }
+}
+
 struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
     let routeID: String?
     let tagDesc: String?
@@ -1471,6 +1488,7 @@ struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
     let poiList: [SendRoutePoiInput]
     let chargeStations: [PlannedRouteStation]
     let steps: [PlannedRouteStep]
+    let energyInput: PlannedRouteEnergyInput?
 
     var id: String {
         routeID ?? "\(tagDesc ?? "plan"):\(driveDistanceDesc ?? ""):\(poiList.count)"
@@ -1491,6 +1509,7 @@ struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
         case poiList = "poi_list"
         case chargeStations = "charge_stations"
         case steps
+        case energyInput = "energy_input"
     }
 
     init(
@@ -1507,7 +1526,8 @@ struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
         driver: SendRouteDriverInput?,
         poiList: [SendRoutePoiInput],
         chargeStations: [PlannedRouteStation],
-        steps: [PlannedRouteStep] = []
+        steps: [PlannedRouteStep] = [],
+        energyInput: PlannedRouteEnergyInput? = nil
     ) {
         self.routeID = routeID
         self.tagDesc = tagDesc
@@ -1523,6 +1543,7 @@ struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
         self.poiList = poiList
         self.chargeStations = chargeStations
         self.steps = steps
+        self.energyInput = energyInput?.isUsable == true ? energyInput : nil
     }
 
     init(from decoder: Decoder) throws {
@@ -1541,6 +1562,226 @@ struct PlannedRouteOption: Decodable, Equatable, Identifiable, Sendable {
         poiList = try container.decodeIfPresent([SendRoutePoiInput].self, forKey: .poiList) ?? []
         chargeStations = try container.decodeIfPresent([PlannedRouteStation].self, forKey: .chargeStations) ?? []
         steps = try container.decodeIfPresent([PlannedRouteStep].self, forKey: .steps) ?? []
+        // An old server or malformed optional metadata must never break route planning/sending.
+        let input = try? container.decode(PlannedRouteEnergyInput.self, forKey: .energyInput)
+        energyInput = input?.isUsable == true ? input : nil
+    }
+}
+
+// MARK: - Read-only departure energy preview
+
+enum PowerForecastError: LocalizedError, Equatable {
+    case missingRouteInput, invalidInput, disabled, unsupported, invalidResponse, mismatchedResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .missingRouteInput: return "路线缺少准确的行驶里程或驾驶时长，请更新后端后重新规划。"
+        case .invalidInput: return "请检查路线、出发时间、气温与车辆参数。"
+        case .disabled: return "后端尚未启用出发能耗预估。"
+        case .unsupported: return "当前后端版本不支持出发能耗预估，请先升级后端。"
+        case .invalidResponse: return "后端返回的能耗预估不完整，请稍后重试。"
+        case .mismatchedResponse: return "返回的预估与本次路线或出发时间不一致，请重新预估。"
+        }
+    }
+}
+
+/// A narrow allowlist: do not serialize vehicle names, tire labels or other local preferences.
+struct PowerForecastVehicle: Encodable, Equatable, Sendable {
+    let massKg: Double
+    let payloadKg: Double
+    let rollingCoefficient: Double
+    let cdAreaM2: Double
+    let accessoryCdAreaM2: Double
+    let driveEfficiency: Double
+    let regenEfficiency: Double
+    let maxAcceptedRegenKW: Double
+    let baseAuxKW: Double
+    let climateMode: String
+    let heatBelowC: Double
+    let coolAboveC: Double
+    let parkedMinutes: Int?
+    let preconditioned: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case massKg = "mass_kg", payloadKg = "payload_kg"
+        case rollingCoefficient = "rolling_coefficient"
+        case cdAreaM2 = "cd_area_m2", accessoryCdAreaM2 = "accessory_cd_area_m2"
+        case driveEfficiency = "drive_efficiency", regenEfficiency = "regen_efficiency"
+        case maxAcceptedRegenKW = "max_accepted_regen_kw", baseAuxKW = "base_aux_kw"
+        case climateMode = "climate_mode", heatBelowC = "heat_below_c", coolAboveC = "cool_above_c"
+        case parkedMinutes = "parked_minutes", preconditioned
+    }
+}
+
+struct PowerForecastWeatherPoint: Encodable, Equatable, Sendable {
+    let latitude: Double
+    let longitude: Double
+    let offsetS: Int
+
+    enum CodingKeys: String, CodingKey {
+        case latitude, longitude, offsetS = "offset_s"
+    }
+}
+
+struct PowerForecastRequest: Encodable, Sendable {
+    struct Route: Encodable, Sendable {
+        let routeID: String?
+        let distanceM: Double
+        let durationS: Double
+        let source = "nio_summary"
+        // The route plan has no reliable road geometry. Never infer it from POIs.
+        let segments: [[String: Double]] = []
+
+        enum CodingKeys: String, CodingKey {
+            case routeID = "route_id", distanceM = "distance_m", durationS = "duration_s"
+            case source, segments
+        }
+    }
+
+    struct Weather: Encodable, Sendable {
+        let temperatureC: Double?
+        let fetchWeather: Bool
+        let points: [PowerForecastWeatherPoint]
+
+        enum CodingKeys: String, CodingKey {
+            case temperatureC = "temperature_c", fetchWeather = "fetch_weather", points
+        }
+    }
+
+    let requestID: String
+    let departureAt: String
+    let route: Route
+    let vehicle: PowerForecastVehicle
+    let weather: Weather
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id", departureAt = "departure_at"
+        case route, vehicle, weather
+    }
+
+    init(
+        requestID: String,
+        departureAt: Date,
+        plan: PlannedRouteOption,
+        vehicle: PowerForecastVehicle,
+        temperatureC: Double?,
+        fetchWeather: Bool,
+        points: [PowerForecastWeatherPoint]
+    ) throws {
+        guard let input = plan.energyInput else { throw PowerForecastError.missingRouteInput }
+        func validID(_ value: String, limit: Int) -> Bool {
+            !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && value.unicodeScalars.count <= limit && value.rangeOfCharacter(from: .controlCharacters) == nil
+        }
+        guard validID(requestID, limit: 96),
+              plan.routeID.map({ validID($0, limit: 512) }) ?? true,
+              departureAt.timeIntervalSince1970.isFinite,
+              temperatureC.map({ (-65...70).contains($0) }) ?? true else {
+            throw PowerForecastError.invalidInput
+        }
+        self.requestID = requestID
+        self.departureAt = ISO8601DateFormatter().string(from: departureAt)
+        route = Route(routeID: plan.routeID, distanceM: input.distanceM, durationS: input.durationS)
+        self.vehicle = vehicle
+
+        // Enforce consent, minimization and manual override at the transport boundary too.
+        let online = fetchWeather && temperatureC == nil && vehicle.climateMode != "off"
+        var coarsePoints: [PowerForecastWeatherPoint] = []
+        if online {
+            guard (1...3).contains(points.count) else { throw PowerForecastError.invalidInput }
+            for point in points {
+                guard (-90...90).contains(point.latitude), (-180...180).contains(point.longitude),
+                      point.offsetS >= (coarsePoints.last?.offsetS ?? 0),
+                      point.offsetS <= Int(ceil(input.durationS)) else {
+                    throw PowerForecastError.invalidInput
+                }
+                coarsePoints.append(PowerForecastWeatherPoint(
+                    latitude: (point.latitude * 10).rounded() / 10,
+                    longitude: (point.longitude * 10).rounded() / 10,
+                    offsetS: point.offsetS
+                ))
+            }
+        }
+        weather = Weather(temperatureC: temperatureC, fetchWeather: online, points: coarsePoints)
+    }
+}
+
+struct PowerForecastResponse: Decodable, Equatable, Sendable {
+    enum Status: String, Decodable, Sendable {
+        case scenarioEstimate = "scenario_estimate"
+        case insufficientData = "insufficient_data"
+    }
+
+    struct Breakdown: Decodable, Equatable, Sendable {
+        let rollingKWh: Double?
+        let aeroKWh: Double?
+        let gradeKWh: Double?
+        let signalsKWh: Double?
+        let cabinKWh: Double?
+        let otherKWh: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case rollingKWh = "rolling_kwh", aeroKWh = "aero_kwh", gradeKWh = "grade_kwh"
+            case signalsKWh = "signals_kwh", cabinKWh = "cabin_kwh", otherKWh = "other_kwh"
+        }
+    }
+
+    let requestID: String
+    let routeID: String?
+    let departureAt: String
+    let status: Status
+    let routeSource: String
+    let estimateKWh: Double?
+    let lowKWh: Double?
+    let highKWh: Double?
+    let breakdown: Breakdown?
+    let weatherSource: String
+    let temperatureC: Double?
+    private let fetchedAt: String?
+    let missingInputs: [String]
+    let calibrated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id", routeID = "route_id", departureAt = "departure_at"
+        case status, routeSource = "route_source", breakdown
+        case estimateKWh = "estimate_kwh", lowKWh = "low_kwh", highKWh = "high_kwh"
+        case weatherSource = "weather_source", temperatureC = "temperature_c"
+        case fetchedAt = "weather_fetched_at", missingInputs = "missing_inputs", calibrated
+    }
+
+    private static func parseInstant(_ value: String) -> Date? {
+        let formatter = ISO8601DateFormatter()
+        if let date = formatter.date(from: value) { return date }
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: value)
+    }
+
+    var weatherFetchedAt: Date? { fetchedAt.flatMap(Self.parseInstant) }
+
+    func validate(for input: PowerForecastRequest) throws {
+        guard let instant = Self.parseInstant(departureAt),
+              ["manual", "open_meteo", "segment_input", "unavailable"].contains(weatherSource),
+              fetchedAt == nil || weatherFetchedAt != nil,
+              temperatureC.map({ (-65...70).contains($0) }) ?? true else {
+            throw PowerForecastError.invalidResponse
+        }
+        guard requestID == input.requestID, routeID == input.route.routeID,
+              routeSource == input.route.source, instant == Self.parseInstant(input.departureAt),
+              weatherSource != "open_meteo" || input.weather.fetchWeather else {
+            throw PowerForecastError.mismatchedResponse
+        }
+        switch status {
+        case .scenarioEstimate:
+            // Climate on and temperature unknown can yield a range with no point estimate.
+            guard let lowKWh, let highKWh, lowKWh >= 0, highKWh >= lowKWh,
+                  estimateKWh.map({ (lowKWh...highKWh).contains($0) }) ?? true else {
+                throw PowerForecastError.invalidResponse
+            }
+        case .insufficientData:
+            guard estimateKWh == nil, lowKWh == nil, highKWh == nil, breakdown == nil else {
+                throw PowerForecastError.invalidResponse
+            }
+        }
     }
 }
 
@@ -1549,12 +1790,39 @@ struct PlanRouteOutcome: Decodable, Equatable, Sendable {
     let serverTime: Int64?
     let toastMsg: String?
     let plans: [PlannedRouteOption]
+    let forecastPlanToken: String?
 
     enum CodingKeys: String, CodingKey {
         case requestID = "request_id"
         case serverTime = "server_time"
         case toastMsg = "toast_msg"
         case plans
+        case forecastPlanToken = "forecast_plan_token"
+    }
+
+    init(requestID: String?, serverTime: Int64?, toastMsg: String?, plans: [PlannedRouteOption],
+         forecastPlanToken: String? = nil) {
+        self.requestID = requestID
+        self.serverTime = serverTime
+        self.toastMsg = toastMsg
+        self.plans = plans
+        self.forecastPlanToken = forecastPlanToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        requestID = try values.decodeIfPresent(String.self, forKey: .requestID)
+        serverTime = try values.decodeIfPresent(Int64.self, forKey: .serverTime)
+        toastMsg = try values.decodeIfPresent(String.self, forKey: .toastMsg)
+        plans = try values.decode([PlannedRouteOption].self, forKey: .plans)
+        // Planning and sending must also work with a legacy or malformed optional token.
+        if let token = try? values.decode(String.self, forKey: .forecastPlanToken),
+           !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           token.unicodeScalars.count <= 512, token.rangeOfCharacter(from: .controlCharacters) == nil {
+            forecastPlanToken = token
+        } else {
+            forecastPlanToken = nil
+        }
     }
 }
 
@@ -2356,6 +2624,44 @@ struct BackendClient: Sendable {
         let request = try makePlanRouteRequest(poiList, includeChargeStops: includeChargeStops)
         let (data, response) = try await session.data(for: request)
         return try decode(data: data, response: response)
+    }
+
+    /// Explicit read-only calculation. No vehicle-control credentials, route send or fallback request.
+    func makePowerForecastRequest(_ input: PowerForecastRequest) throws -> URLRequest {
+        var request = makeRequest(path: "api/v1/vehicle/route/energy-preview")
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+        do {
+            request.httpBody = try JSONEncoder().encode(input)
+        } catch {
+            throw PowerForecastError.invalidInput
+        }
+        return request
+    }
+
+    func fetchPowerForecast(_ input: PowerForecastRequest) async throws -> PowerForecastResponse {
+        let request = try makePowerForecastRequest(input)
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        do {
+            let result: PowerForecastResponse = try decode(data: data, response: response)
+            try result.validate(for: input)
+            return result
+        } catch let error as BackendClientError {
+            switch error {
+            case .serverFailure("departure_forecast_disabled", _, 404):
+                throw PowerForecastError.disabled
+            case .httpStatus(404), .httpStatus(405), .serverFailure(_, _, 404), .serverFailure(_, _, 405):
+                throw PowerForecastError.unsupported
+            case .serverFailure(_, _, 400):
+                throw PowerForecastError.invalidInput
+            case .decodingFailed:
+                throw PowerForecastError.invalidResponse
+            default:
+                throw error
+            }
+        }
     }
 
     /// Single explicit POST to send a route/destination to the bound vehicle.
