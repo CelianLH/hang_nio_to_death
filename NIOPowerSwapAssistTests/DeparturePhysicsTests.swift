@@ -16,6 +16,9 @@ final class DeparturePhysicsTests: XCTestCase {
         var p = P.Plan(departureAt: departure, distanceM: 123456, durationS: 7200)
         let unavailable = try P.predict(plan: p, vehicle: car)
         XCTAssertNil(unavailable.estimateKWh)
+        let typical = try XCTUnwrap(unavailable.typicalScenarioKWh)
+        XCTAssertGreaterThan(typical, try XCTUnwrap(unavailable.lowKWh))
+        XCTAssertLessThan(typical, try XCTUnwrap(unavailable.highKWh))
         XCTAssertNil(unavailable.breakdown?.cabinKWh)
         XCTAssertEqual(try XCTUnwrap(unavailable.lowKWh), 12.024241290404024, accuracy: 1e-9)
         XCTAssertEqual(try XCTUnwrap(unavailable.highKWh), 28.091983378157156, accuracy: 1e-9)
@@ -34,6 +37,7 @@ final class DeparturePhysicsTests: XCTestCase {
             let a = try P.predict(plan: p, vehicle: car)
             XCTAssertFalse(a.calibrated)
             XCTAssertEqual(try XCTUnwrap(a.estimateKWh), point, accuracy: 1e-9)
+            XCTAssertEqual(try XCTUnwrap(a.typicalScenarioKWh), point, accuracy: 1e-9)
             XCTAssertEqual(try XCTUnwrap(a.lowKWh), low, accuracy: 1e-9)
             XCTAssertEqual(try XCTUnwrap(a.highKWh), high, accuracy: 1e-9)
             for style in P.DrivingStyle.allCases {
@@ -91,6 +95,41 @@ final class DeparturePhysicsTests: XCTestCase {
             XCTAssertEqual(a.breakdown?.signalsKWh == nil, count == nil)
             XCTAssertEqual(a.coverage.signals, count == nil ? 0 : 1)
         }
+    }
+
+    func testNearestHourTemperatureStaysOnSampledSegments() throws {
+        for shift in [0.0, 840.0] {
+            let start = departure.addingTimeInterval(shift)
+            let checkpoints = [0: 0.0, 15: 10_800.0, 29: 21_600.0]
+            let segments: [P.Segment] = (0..<30).map { index in
+                .init(distanceM: 18_300, durationS: 720, timing: .allocated,
+                      weather: checkpoints[index].map {
+                          .init(validAt: departure.addingTimeInterval($0), temperatureC: -5, headwindKph: nil)
+                      })
+            }
+            let p = P.Plan(departureAt: start, distanceM: 549_000, durationS: 21_600,
+                           segments: segments, useForecastWeather: true)
+            let r = try P.predict(plan: p, vehicle: car)
+            XCTAssertEqual(r.coverage.temperature, 0.1, accuracy: 1e-12)
+            XCTAssertEqual(r.coverage.wind, 0)
+            XCTAssertNil(r.estimateKWh)
+        }
+    }
+
+    func testNearestHourBoundaryDoesNotWidenProjectedWindGate() throws {
+        var p = roadPlan()
+        let midpoint = departure.addingTimeInterval(300)
+        p.segments[0].weather = .init(validAt: midpoint.addingTimeInterval(-1800),
+                                     temperatureC: 2, headwindKph: 25)
+        let boundary = try P.predict(plan: p, vehicle: car)
+        XCTAssertEqual(boundary.coverage.temperature, 1)
+        XCTAssertEqual(boundary.coverage.wind, 0)
+        p.segments[0].weather?.validAt = midpoint.addingTimeInterval(1801)
+        let outside = try P.predict(plan: p, vehicle: car)
+        XCTAssertEqual(outside.coverage.temperature, 0)
+        XCTAssertEqual(outside.coverage.wind, 0)
+        p.manualTemperatureC = 18
+        XCTAssertEqual(try P.predict(plan: p, vehicle: car).temperatureSource, .manual)
     }
 
     func testCoverageUsesTimeForClimateAndDistanceForRoadInputs() throws {

@@ -77,7 +77,12 @@ struct PowerForecastVehicleSettings: Codable, Equatable, Sendable {
     }
     var heatBelowC = 10
     var coolAboveC = 20
+    // A personal planning assumption, not a measured tire specification.
+    #if NIO_PERSONAL_ROLLING_DEFAULT
+    var rollingCoefficient = 0.020
+    #else
     var rollingCoefficient = 0.010
+    #endif
     var cdAreaM2 = 0.65
     var driveEfficiency = 0.90
     var regenEfficiency = 0.65

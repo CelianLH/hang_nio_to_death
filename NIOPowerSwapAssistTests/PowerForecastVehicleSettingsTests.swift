@@ -8,10 +8,12 @@ struct PowerForecastVehicleSettingsTests {
     @Test func existingProfilesKeepTheirValuesAndDefaultToDaily() throws {
         var profile = Settings()
         profile.massKg = 2380
+        profile.rollingCoefficient = 0.015
         let legacy = try JSONEncoder().encode(profile)
         #expect(!String(decoding: legacy, as: UTF8.self).contains("drivingStyle"))
         let restored = try JSONDecoder().decode(Settings.self, from: legacy)
         #expect(restored.massKg == 2380)
+        #expect(restored.rollingCoefficient == 0.015)
         #expect(restored.drivingStyle == .daily)
         for style in DeparturePhysics.DrivingStyle.allCases {
             profile.drivingStyle = style
@@ -25,8 +27,13 @@ struct PowerForecastVehicleSettingsTests {
     @Test func exampleMatchesTheForecastContract() {
         let settings = Settings()
         #expect(settings.validationIssue == nil)
+        #if NIO_PERSONAL_ROLLING_DEFAULT
+        let expectedRollingCoefficient = 0.020
+        #else
+        let expectedRollingCoefficient = 0.010
+        #endif
         #expect(settings.vehicle == PowerForecastVehicle(
-            massKg: 2200, payloadKg: 0, rollingCoefficient: 0.010, cdAreaM2: 0.65,
+            massKg: 2200, payloadKg: 0, rollingCoefficient: expectedRollingCoefficient, cdAreaM2: 0.65,
             accessoryCdAreaM2: 0, driveEfficiency: 0.9, regenEfficiency: 0.65,
             maxAcceptedRegenKW: 35, baseAuxKW: 0.5, climateMode: "auto",
             heatBelowC: 10, coolAboveC: 20, parkedMinutes: nil, preconditioned: false

@@ -90,6 +90,9 @@ enum DeparturePhysics {
         enum TemperatureSource: Sendable { case manual, forecast, unavailable }
         var status = Status.insufficientData
         var estimateKWh: Double?
+        // The baseline scenario is useful even with assumed cabin load; it
+        // must not be mistaken for estimateKWh with complete climate inputs.
+        var typicalScenarioKWh: Double?
         var lowKWh: Double?
         var highKWh: Double?
         var breakdown: Breakdown?
@@ -119,20 +122,21 @@ enum DeparturePhysics {
         var inconsistentETA = false
         for index in segments.indices {
             let step = segments[index]
-            // Backend controls freshness and interpolation. Require a validity
-            // instant near this segment, not just a recently fetched response.
+            // The provider attaches the nearest hourly temperature to this
+            // segment only. It may be up to 30 min from the midpoint, even
+            // on a short segment. Do not copy that sample to adjacent segments.
             let midpoint = plan.departureAt.addingTimeInterval(elapsed + step.durationS / 2)
             var weather: Weather?
-            if plan.useForecastWeather, vehicle.climateMode != "off",
-               let w = step.weather,
-               abs(w.validAt.timeIntervalSince(midpoint)) <= min(3600, step.durationS / 2 + 1) {
-                weather = Weather(
-                    validAt: w.validAt,
-                    // Manual temperature does not cancel an independently consented wind sample.
-                    temperatureC: plan.manualTemperatureC == nil
-                        ? w.temperatureC.flatMap { (-65...70).contains($0) ? $0 : nil } : nil,
-                    headwindKph: w.headwindKph.flatMap { (-220...220).contains($0) ? $0 : nil }
-                )
+            if plan.useForecastWeather, vehicle.climateMode != "off", let w = step.weather {
+                let offset = abs(w.validAt.timeIntervalSince(midpoint))
+                let temperature = plan.manualTemperatureC == nil && offset <= 1_800
+                    ? w.temperatureC.flatMap { (-65...70).contains($0) ? $0 : nil } : nil
+                // Projected wind is a separate route input. Keep its existing validity gate.
+                let wind = offset <= min(3600, step.durationS / 2 + 1)
+                    ? w.headwindKph.flatMap { (-220...220).contains($0) ? $0 : nil } : nil
+                if temperature != nil || wind != nil {
+                    weather = Weather(validAt: w.validAt, temperatureC: temperature, headwindKph: wind)
+                }
             }
             segments[index].weather = weather
             if let t = plan.manualTemperatureC ?? weather?.temperatureC {
@@ -196,6 +200,7 @@ enum DeparturePhysics {
         output.lowKWh = max(0, min(favorable, typical.energy, demanding))
         output.highKWh = max(favorable, typical.energy, demanding)
         output.breakdown = typical.parts
+        output.typicalScenarioKWh = typical.energy
         if typical.parts.cabinKWh != nil { output.estimateKWh = typical.energy }
         return output
     }

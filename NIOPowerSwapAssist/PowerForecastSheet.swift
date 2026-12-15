@@ -1,51 +1,181 @@
 import Foundation
 import SwiftUI
 
-/// Only a button in the selected plan owns this sheet. Opening it never sends
-/// a route or requests weather. A new plan or account ends the whole session.
+/// The planner enriches only its selected route and shares that request with
+/// the details sheet. It never sends anything to the vehicle.
+struct InitialRouteForecastLoad {
+    let departure: Date
+    let result: Task<DeparturePreview, Error>
+}
 struct PowerForecastEntry: View {
     let plan: PlannedRouteOption
     let planRequestID: String?
     let planToken: String?
-    @ObservedObject var viewModel: VehicleViewModel
+    let scope: PowerForecastVehicleSettings.Scope
+    let fetch: DeparturePreview.Fetch
+    @AppStorage private var profileData: Data
     @State private var presented = false
+    @State private var cached: CachedBaseline?
+    @State private var onlineKey: OnlineKey?
+    @State private var initialLoad: InitialRouteForecastLoad?
+    @State private var onlinePreview: DeparturePreview?
 
-    private var scope: PowerForecastVehicleSettings.Scope {
-        .init(baseURLString: viewModel.baseURLString,
-              vehicleID: viewModel.dashboard?.vehicleID ?? viewModel.vehicleProfile?.vehicleID)
+    private struct OnlineKey: Equatable {
+        let baseline: BaselineKey
+        let routeID: String?
+        let requestID: String?
+        let token: String?
+    }
+
+    private var currentOnlineKey: OnlineKey {
+        OnlineKey(baseline: baselineKey, routeID: plan.routeID, requestID: planRequestID, token: planToken)
+    }
+
+    private var canEnrich: Bool {
+        PowerForecastRouteDataDefaults.enabled && DeparturePreview.canLoad(plan: plan, token: planToken)
+    }
+
+    private var freshLoad: InitialRouteForecastLoad? {
+        guard onlineKey == currentOnlineKey, let initialLoad,
+              Date().timeIntervalSince(initialLoad.departure) < 600 else { return nil }
+        return initialLoad
+    }
+
+    private var enriched: DeparturePreview? { freshLoad == nil ? nil : onlinePreview }
+
+    private struct BaselineKey: Equatable {
+        let scope: PowerForecastVehicleSettings.Scope
+        let input: PlannedRouteEnergyInput?
+        let profileData: Data
+    }
+    private struct CachedBaseline {
+        let key: BaselineKey
+        let value: DeparturePreview?
+    }
+
+    init(plan: PlannedRouteOption, planRequestID: String?, planToken: String?,
+         scope: PowerForecastVehicleSettings.Scope, fetch: @escaping DeparturePreview.Fetch) {
+        self.plan = plan
+        self.planRequestID = planRequestID
+        self.planToken = planToken
+        self.scope = scope
+        self.fetch = fetch
+        _profileData = AppStorage(wrappedValue: Data(), scope.storageKey)
+    }
+
+    private var baselineKey: BaselineKey {
+        BaselineKey(scope: scope, input: plan.energyInput, profileData: profileData)
+    }
+
+    private func refreshBaseline() {
+        let key = baselineKey
+        guard cached?.key != key else { return }
+        let settings = PowerForecastVehicleSettings.load(scope: scope)
+        let estimate = try? DeparturePreview.localSummary(plan: plan, departure: .now, settings: settings)
+        cached = CachedBaseline(key: key, value: estimate)
+    }
+
+    @MainActor private func enrichSelection() async {
+        let key = currentOnlineKey
+        onlineKey = key
+        onlinePreview = nil
+        initialLoad = nil
+        guard canEnrich, !Task.isCancelled else { return }
+        let start = Date()
+        let route = plan
+        let token = planToken
+        let profile = PowerForecastVehicleSettings.load(scope: scope)
+        let fetch = fetch
+        let result = Task { @MainActor in
+            try await DeparturePreview.calculate(
+                plan: route, token: token, departure: start, nonce: UUID(),
+                settings: profile, manualTemperatureC: nil, weather: true, terrain: true, fetch: fetch
+            )
+        }
+        initialLoad = InitialRouteForecastLoad(departure: start, result: result)
+        let value = await withTaskCancellationHandler {
+            try? await result.value
+        } onCancel: { result.cancel() }
+        guard !Task.isCancelled, onlineKey == key else { return }
+        onlinePreview = value
+        if value == nil { initialLoad = nil }
     }
 
     var body: some View {
-        Button {
-            presented = true
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "bolt.fill").foregroundStyle(AppPalette.blue)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("预估耗电").font(.subheadline.weight(.semibold))
-                    Text(plan.energyInput?.isUsable != true ? "缺少路线数据，查看原因" : "按所选方案估算，不会发送到车机")
+        VStack(alignment: .leading, spacing: 9) {
+            Label("典型耗电", systemImage: "bolt.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AppPalette.blue)
+            let baseline = cached?.key == baselineKey ? cached?.value : nil
+            if let estimate = (enriched ?? baseline)?.estimate,
+               let typical = estimate.typicalScenarioKWh, let high = estimate.highKWh {
+                Text("约 \(Self.energy(typical)) kWh")
+                    .font(.title2.bold()).monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("route.forecast.baseline")
+                Text("保守用电预算 \(Self.energy(high)) kWh")
+                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+                    .accessibilityIdentifier("route.forecast.baseline.budget")
+                if let estimate = enriched?.estimate {
+                    let climate = estimate.temperatureSource == .forecast
+                        ? "气温覆盖 \(Self.percent(estimate.coverage.temperature))" : "未计入预报气温"
+                    let terrain = estimate.coverage.elevation > 0
+                        ? "地形覆盖 \(Self.percent(estimate.coverage.elevation))" : "未计入坡度"
+                    Text("\(climate) · \(terrain)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let notice = enriched?.notice {
+                        Text(notice).font(.caption).foregroundStyle(.secondary)
+                    }
+                } else if freshLoad != nil {
+                    ProgressView("正在补充天气与地形…").controlSize(.small)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                } else {
+                    Text("按路线摘要估算，未计天气和坡度。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                Text("预算不含到站余量。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text(plan.energyInput?.isUsable == true && cached?.key != baselineKey
+                     ? "正在估算…" : "暂时无法估算")
+                    .font(.subheadline).foregroundStyle(.secondary)
             }
-            .frame(minHeight: 44)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 12))
+            Button {
+                presented = true
+            } label: {
+                Label("调整条件与查看依据", systemImage: "slider.horizontal.3")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(AppPalette.blue)
+            .accessibilityIdentifier("route.forecast.open")
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("route.forecast.open")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15)
+                .strokeBorder(AppPalette.blue.opacity(0.15), lineWidth: 1)
+        }
         .sheet(isPresented: $presented) {
-            PowerForecastSheet(plan: plan, token: planToken, scope: scope, fetch: viewModel.fetchDepartureRouteFeatures)
+            PowerForecastSheet(plan: plan, token: planToken, scope: scope,
+                               initialLoad: freshLoad, fetch: fetch)
                 .id(scope)
         }
-        .onChange(of: plan) { presented = false }
+        .onChange(of: plan.id) { presented = false }
+        .onChange(of: baselineKey, initial: true) { refreshBaseline() }
+        .task(id: currentOnlineKey) { await enrichSelection() }
         .onChange(of: planRequestID) { presented = false }
         .onChange(of: planToken) { presented = false }
         .onChange(of: scope) { presented = false }
-        .onChange(of: viewModel.monitorConfigurationRevision) { presented = false }
+    }
+
+    private static func percent(_ value: Double) -> String {
+        value.formatted(.percent.precision(.fractionLength(0)))
+    }
+
+    private static func energy(_ kWh: Double) -> String {
+        kWh.formatted(.number.precision(.fractionLength(1)))
     }
 }
 
@@ -82,6 +212,22 @@ struct DeparturePreview: Equatable, Sendable {
             && !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    static func localSummary(
+        plan: PlannedRouteOption,
+        departure: Date,
+        settings: PowerForecastVehicleSettings,
+        manualTemperatureC: Double? = nil,
+        notice: String? = nil
+    ) throws -> Self {
+        guard let input = plan.energyInput, input.isUsable else { throw PowerForecastError.missingRouteInput }
+        let local = DeparturePhysics.Plan(
+            departureAt: departure, distanceM: input.distanceM, durationS: input.durationS,
+            manualTemperatureC: manualTemperatureC
+        )
+        let estimate = try DeparturePhysics.predict(plan: local, vehicle: settings.vehicle, style: settings.drivingStyle)
+        return Self(estimate: estimate, geometrySource: "nio_summary", notice: notice)
+    }
+
     @MainActor static func calculate(
         plan: PlannedRouteOption, token: String?, departure: Date, nonce: UUID,
         settings: PowerForecastVehicleSettings, manualTemperatureC: Double?,
@@ -90,12 +236,8 @@ struct DeparturePreview: Equatable, Sendable {
         try Task.checkCancellation()
         guard let input = plan.energyInput, input.isUsable else { throw PowerForecastError.missingRouteInput }
         func summary(_ notice: String) throws -> Self {
-            let local = DeparturePhysics.Plan(
-                departureAt: departure, distanceM: input.distanceM, durationS: input.durationS,
-                manualTemperatureC: manualTemperatureC
-            )
-            let estimate = try DeparturePhysics.predict(plan: local, vehicle: settings.vehicle, style: settings.drivingStyle)
-            return Self(estimate: estimate, geometrySource: "nio_summary", notice: notice)
+            try localSummary(plan: plan, departure: departure, settings: settings,
+                             manualTemperatureC: manualTemperatureC, notice: notice)
         }
 
         guard canLoad(plan: plan, token: token), let token, let routeID = plan.routeID else {
@@ -139,6 +281,18 @@ struct DeparturePreview: Equatable, Sendable {
     }
 }
 
+enum PowerForecastRouteDataDefaults {
+    // Personal distribution only: users of ordinary builds still explicitly
+    // choose whether to query external route-data providers.
+    static var enabled: Bool {
+        #if NIO_PERSONAL_DEFAULT_ROUTE_DATA
+        true
+        #else
+        false
+        #endif
+    }
+}
+
 struct PowerForecastSheet: View {
     private enum Weather: Hashable { case unknown, manual, forecast }
     private enum StateOfEstimate: Equatable {
@@ -151,6 +305,7 @@ struct PowerForecastSheet: View {
     let plan: PlannedRouteOption
     let token: String?
     let scope: PowerForecastVehicleSettings.Scope
+    let initialLoad: InitialRouteForecastLoad?
     let fetch: DeparturePreview.Fetch
 
     @Environment(\.dismiss) private var dismiss
@@ -159,10 +314,12 @@ struct PowerForecastSheet: View {
     @AccessibilityFocusState private var resultFocused: Bool
     @State private var settings: PowerForecastVehicleSettings
     @State private var editingVehicle = false
+    @State private var showingConditions = false
     @State private var leaveNow = true
     @State private var departure = Date().addingTimeInterval(3_600)
     @State private var weather = Weather.unknown
     @State private var terrain = false
+    @State private var performedInitialLookup = false
     @State private var degrees = ""
     @State private var state = StateOfEstimate.idle
     @State private var gate = PowerForecastRequestGate()
@@ -170,12 +327,18 @@ struct PowerForecastSheet: View {
     @State private var expiresAt: Date?
 
     init(plan: PlannedRouteOption, token: String?, scope: PowerForecastVehicleSettings.Scope,
-         fetch: @escaping DeparturePreview.Fetch) {
+         initialLoad: InitialRouteForecastLoad? = nil, fetch: @escaping DeparturePreview.Fetch) {
+        self.initialLoad = initialLoad
         self.token = token
         self.plan = plan
         self.scope = scope
         self.fetch = fetch
-        _settings = State(initialValue: PowerForecastVehicleSettings.load(scope: scope))
+        let profile = PowerForecastVehicleSettings.load(scope: scope)
+        _settings = State(initialValue: profile)
+        if PowerForecastRouteDataDefaults.enabled && DeparturePreview.canLoad(plan: plan, token: token) {
+            _weather = State(initialValue: profile.climateMode == .off ? .unknown : .forecast)
+            _terrain = State(initialValue: true)
+        }
     }
 
     private var temperature: Double? {
@@ -204,8 +367,14 @@ struct PowerForecastSheet: View {
                         ScrollView {
                             VStack(spacing: 14) {
                                 summary(input).id("forecast.summary")
-                                conditions
-                                vehicleButton
+                                DisclosureGroup("调整条件", isExpanded: $showingConditions) {
+                                    VStack(spacing: 12) {
+                                        conditions
+                                        vehicleButton
+                                    }
+                                    .padding(.top, 8)
+                                }
+                                .nioCard(cornerRadius: 18, padding: 16)
                             }
                             .padding(16)
                         }
@@ -216,7 +385,9 @@ struct PowerForecastSheet: View {
                             resultFocused = !loading
                         }
                     }
-                    .safeAreaInset(edge: .bottom) { actionBar }
+                    .safeAreaInset(edge: .bottom) {
+                        if showingConditions || loading { actionBar }
+                    }
                 } else {
                     ContentUnavailableView("暂时无法估算", systemImage: "map",
                         description: Text("蔚来路线缺少可核对的行驶里程或行车时长。请返回重新规划，或换一条路线。"))
@@ -232,6 +403,16 @@ struct PowerForecastSheet: View {
             }
             .sheet(isPresented: $editingVehicle) {
                 PowerForecastVehicleSettingsView(settings: changing($settings), scope: scope)
+            }
+            .onAppear {
+                guard !performedInitialLookup else { return }
+                performedInitialLookup = true
+                guard PowerForecastRouteDataDefaults.enabled && hasFeatures else { return }
+                if let initialLoad, Date().timeIntervalSince(initialLoad.departure) < 600 {
+                    adopt(initialLoad)
+                } else {
+                    calculate()
+                }
             }
             .onChange(of: plan) { invalidate() }
             .onChange(of: token) { invalidate() }
@@ -273,11 +454,12 @@ struct PowerForecastSheet: View {
             Divider()
             switch state {
             case .idle:
-                Text(hasFeatures ? "点击预估后获取路线详情，由本机计算。车辆设置和驾驶风格不上传。" : "当前路线仅支持在本机按里程和行车时长估算，不含停车补能时间。")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                localBaseline
             case .loading:
-                ProgressView("正在预估耗电…").progressViewStyle(.circular)
+                localBaseline
+                ProgressView("正在补充路线数据…").progressViewStyle(.circular)
             case .failed(let message):
+                localBaseline
                 Label(message, systemImage: "exclamationmark.circle")
                     .font(.subheadline).foregroundStyle(AppPalette.amber)
                     .accessibilityFocused($resultFocused)
@@ -289,6 +471,19 @@ struct PowerForecastSheet: View {
         }
         .nioCard(cornerRadius: 18, padding: 16)
         .accessibilityIdentifier("route.forecast.summary")
+    }
+
+    @ViewBuilder private var localBaseline: some View {
+        let start = leaveNow ? Date() : departure
+        if let preview = try? DeparturePreview.localSummary(
+            plan: plan, departure: start, settings: settings, manualTemperatureC: temperature
+        ) {
+            PowerForecastResult(preview: preview, departure: start, style: settings.drivingStyle,
+                                requestedWeather: false, requestedTerrain: false, isLoadingRouteData: loading)
+        } else {
+            Text("路线信息不足，暂时无法估算。")
+                .font(.subheadline).foregroundStyle(.secondary)
+        }
     }
 
     private var conditions: some View {
@@ -324,12 +519,12 @@ struct PowerForecastSheet: View {
                         .font(.caption).foregroundStyle(AppPalette.amber)
                 }
             } else if weather == .forecast {
-                Text("点「预估耗电」即同意后台把沿途最多 3 处粗略位置（精度 0.1°）和预计时间发给 Open-Meteo 查询气温。")
+                Text("查询时后台会向 Open-Meteo 发送沿途最多 3 处粗略位置（精度 0.1°）及预计时间。")
                     .font(.caption).foregroundStyle(.secondary)
             } else if settings.climateMode == .off {
                 Text("空调已关闭，不联网查天气。").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text(canFetchWeather ? "不向天气服务发送坐标。气温未知时只给出耗电区间。" : "当前路线无法查询预报，可手动输入气温。")
+                Text(canFetchWeather ? "不向天气服务发送坐标。未知路段使用模型的空调情景假设。" : "当前路线无法查询预报，可手动输入气温。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             if hasFeatures {
@@ -337,8 +532,8 @@ struct PowerForecastSheet: View {
                 Toggle("查询沿途地形", isOn: changing($terrain))
                     .accessibilityIdentifier("route.forecast.terrain")
                 Text(terrain
-                     ? "点「预估耗电」即同意后台向 AWS 请求沿途所需的 Copernicus 高程图块。数据源可见大致区域与服务端 IP，不发送坐标列表。"
-                     : "默认不向地形服务请求图块。")
+                     ? "查询时后台向 AWS 请求沿途所需的 Copernicus 高程图块。数据源可见大致区域和服务端 IP，不接收坐标列表。"
+                     : "关闭后不向地形服务请求图块。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -371,7 +566,7 @@ struct PowerForecastSheet: View {
         Button {
             if loading { invalidate() } else { calculate() }
         } label: {
-            Text(loading ? "取消预估" : "预估耗电")
+            Text(loading ? "取消补充" : "应用条件")
                 .font(.headline)
                 .frame(maxWidth: .infinity, minHeight: 44)
         }
@@ -406,6 +601,26 @@ struct PowerForecastSheet: View {
         guard let expiresAt, expiresAt <= .now else { return }
         invalidate()
         state = .failed(leaveNow ? "出发时间已变化，请重新预估。" : "出发时间已过，请选择新的时间。")
+    }
+
+    private func adopt(_ initial: InitialRouteForecastLoad) {
+        invalidate()
+        let nonce = gate.begin()
+        state = .loading
+        expiresAt = initial.departure.addingTimeInterval(600)
+        task = Task { @MainActor in
+            do {
+                let preview = try await initial.result.value
+                guard !Task.isCancelled, gate.accepts(nonce) else { return }
+                state = .received(preview, departure: initial.departure)
+                task = nil
+                expireIfNeeded()
+            } catch {
+                guard !Task.isCancelled, gate.accepts(nonce) else { return }
+                invalidate()
+                state = .failed("未取得可核对的天气或地形，可应用条件重试。")
+            }
+        }
     }
 
     private func calculate() {
@@ -452,6 +667,7 @@ private struct PowerForecastResult: View {
     let style: DeparturePhysics.DrivingStyle
     let requestedWeather: Bool
     let requestedTerrain: Bool
+    var isLoadingRouteData = false
 
     private var response: DeparturePhysics.Estimate { preview.estimate }
     private var routeLabel: String {
@@ -483,23 +699,38 @@ private struct PowerForecastResult: View {
             if let notice = preview.notice {
                 Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(AppPalette.amber)
             }
-            if response.status == .scenarioEstimate, let low = response.lowKWh, let high = response.highKWh {
-                if let estimate = response.estimateKWh {
-                    Text("约 \(number(estimate)) kWh")
-                        .font(.largeTitle.bold()).monospacedDigit()
-                    Text("情景区间 \(number(low))–\(number(high)) kWh").font(.subheadline)
-                } else {
-                    Text("\(number(low))–\(number(high)) kWh").font(.title.bold()).monospacedDigit()
-                    Text("气温数据不全，空调耗电只能按区间估算。")
-                        .font(.subheadline).foregroundStyle(.secondary)
+            if response.status == .scenarioEstimate, let low = response.lowKWh,
+               let typical = response.typicalScenarioKWh, let high = response.highKWh {
+                Text("典型耗电").font(.subheadline.weight(.semibold))
+                Text("约 \(number(typical)) kWh")
+                    .font(.largeTitle.bold()).monospacedDigit()
+                    .accessibilityIdentifier("route.forecast.typical")
+                LabeledContent("保守用电预算", value: "\(number(high)) kWh")
+                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+                    .accessibilityIdentifier("route.forecast.budget")
+                Text("预算不含到站余量。").font(.caption).foregroundStyle(.secondary)
+                if response.missingInputs.contains("temperature") {
+                    Text("气温未覆盖全程，缺失路段的空调用电按模型假设估算。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                DisclosureGroup("情景范围与假设") {
+                    LabeledContent("有利到不利", value: "\(number(low))–\(number(high)) kWh")
+                    Text("范围来自不同工况，不是实车误差范围。保守预算取模型中耗电最高的情景，不保证够用。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if response.estimateKWh == nil {
+                        Text("缺气温的路段，典型情景采用 2.5 kW 空调负荷，不利情景采用 5.0 kW（空调已关闭时不计）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }.font(.subheadline)
                 Text("\(departure.formatted(date: .abbreviated, time: .shortened)) 出发 · \(routeLabel)")
                     .font(.caption).foregroundStyle(.secondary)
                 if response.estimatedSegmentTimes {
                     Text("分段用时按路线总时长分配，并非实际车速。").font(.caption).foregroundStyle(.secondary)
                 }
-                weatherLine
-                terrainLine
+                if !isLoadingRouteData {
+                    weatherLine
+                    terrainLine
+                }
                 Text(response.styleApplicable ? "\(style.label)驾驶 · 用于路口启停估算" : "缺少可用的启停信息，驾驶风格未参与计算。")
                     .font(.caption).foregroundStyle(.secondary)
                 Text("本机物理估算，未经实车校准。补能请以车机提示为准。")
