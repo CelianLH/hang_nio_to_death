@@ -2223,8 +2223,14 @@ mod tests {
                  ]}
             ]}
         })).unwrap();
-        let parsed =
-            parse_route_plan_envelope("test", Some((39.01, 117.70)), envelope, true).unwrap();
+        let parsed = parse_route_plan_envelope(
+            "test",
+            Some((39.01, 117.70)),
+            envelope,
+            true,
+            &BrandProfile::nio(),
+        )
+        .unwrap();
         let cache = crate::departure_features::PlanCache::new(
             crate::nio_departure_datum::NioDatum::Unverified,
             false,
