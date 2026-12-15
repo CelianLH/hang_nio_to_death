@@ -4,18 +4,25 @@ mod brand;
 mod certificate_issuance;
 mod config;
 mod daily_checkin;
+mod departure_features;
+mod departure_terrain;
+mod departure_terrain_profiles;
 mod detector;
 mod diesel_query;
 mod events;
+mod forecast_weather;
 mod live_activity_push;
 mod models;
 mod nearby_stations;
+mod nio_departure_datum;
 mod nio_login;
+mod nio_route_shape;
 mod oauth_tokens;
 mod openapi;
 mod pg_store;
 mod pin_secret;
 mod poller;
+mod power_forecast;
 mod provider;
 mod rewards;
 mod route_estimate;
@@ -236,9 +243,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(slug, _)| slug != "default")
         .collect();
     info!(address = %bind_addr, tenants = scoped.len() + 1, "NIO swap history backend listening");
+    let departure_forecast = api::DepartureForecastEnabled::from_env();
     HttpServer::new(move || {
         let mut app = App::new()
             .app_data(default_state.clone())
+            .app_data(departure_forecast)
             .app_data(web::Data::new(default_state.mcp_oauth.clone()))
             .app_data(api::json_config())
             .wrap(Logger::default())
@@ -406,6 +415,10 @@ async fn build_state(
         events,
         live_activity,
         poller,
+        forecast_plans: config
+            .api_key
+            .as_ref()
+            .and_then(|_| departure_features::PlanCache::from_env()),
         api_key: config.api_key.map(Arc::from),
         tenant_mode,
         poll_interval: config.poll_interval,

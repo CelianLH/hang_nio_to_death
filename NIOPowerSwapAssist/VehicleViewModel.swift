@@ -1735,6 +1735,23 @@ final class VehicleViewModel: ObservableObject {
         return stations
     }
 
+    func fetchDepartureRouteFeatures(_ input: DepartureRouteFeaturesRequest) async throws -> DepartureRouteFeatures {
+        #if DEBUG
+        if isDesignPreview {
+            throw BackendClientError.invalidBaseURL
+        }
+        #endif
+        guard let configuration = try? settingsStore.configuration() else {
+            throw BackendClientError.invalidBaseURL
+        }
+        let revision = settingsRevision
+        try Task.checkCancellation()
+        let outcome = try await client(for: configuration).fetchDepartureRouteFeatures(input)
+        guard revision == settingsRevision else { throw BackendClientError.configurationChanged }
+        try Task.checkCancellation()
+        return outcome
+    }
+
     func planRouteToVehicle(
         _ poiList: [SendRoutePoiInput],
         includeChargeStops: Bool = true

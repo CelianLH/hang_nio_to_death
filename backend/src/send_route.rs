@@ -231,8 +231,16 @@ pub struct PlannedRouteStep {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PlannedRouteEnergyInput {
+    pub distance_m: f64,
+    pub duration_s: i64,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct PlannedRouteOption {
     pub route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_input: Option<PlannedRouteEnergyInput>,
     pub tag_desc: Option<String>,
     pub drive_distance_desc: Option<String>,
     pub drive_duration_desc: Option<String>,
@@ -250,6 +258,8 @@ pub struct PlannedRouteOption {
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct PlanRouteOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forecast_plan_token: Option<String>,
     pub request_id: Option<String>,
     pub server_time: Option<i64>,
     pub toast_msg: Option<String>,
@@ -372,6 +382,10 @@ impl UpstreamFailButtonInfo {
 
 #[derive(Debug, Deserialize)]
 struct UpstreamPlan {
+    // Optional opaque steps, never part of the vehicle payload. Parse only
+    // after associating them with a usable candidate on an opted-in /plan.
+    #[serde(default)]
+    steps: Value,
     #[serde(default)]
     route_id: Option<String>,
     #[serde(default)]
@@ -444,6 +458,22 @@ struct UpstreamPlanSummary {
     has_risk: Option<bool>,
 }
 
+impl UpstreamPlanSummary {
+    fn energy_input(&self) -> Option<PlannedRouteEnergyInput> {
+        // A live energymap-multi response reports metres and driving seconds
+        // (e.g. 19,468 m and 1,755 s). Exclude charging time and pass the
+        // numeric duration through without parsing localized display strings.
+        let distance_m = self.drive_distance?;
+        let duration_s = i64::from(self.plan_driver_duration?);
+        crate::power_forecast::valid_route_totals(distance_m, duration_s as f64).then_some(
+            PlannedRouteEnergyInput {
+                distance_m,
+                duration_s,
+            },
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct UpstreamRouteResource {
     #[serde(default)]
@@ -499,6 +529,7 @@ struct UpstreamSwapClone {
 }
 
 struct ConvertedPlan {
+    raw_steps: Value,
     upstream_request: UpstreamSendRouteRequest,
     option: PlannedRouteOption,
     summary: PlannedRouteSummary,
@@ -655,17 +686,13 @@ impl NioSendRouteClient {
         &self,
         input: PlanRouteInput,
         vehicle_ctx: RouteVehicleContext,
+        cache: Option<&crate::departure_features::PlanCache>,
     ) -> Result<PlanRouteOutcome, SendRouteError> {
         let include_charge_stops = input.include_charge_stops.unwrap_or(true);
         let parsed = self
             .fetch_converted_plans(&input.poi_list, &vehicle_ctx, include_charge_stops)
             .await?;
-        Ok(PlanRouteOutcome {
-            request_id: parsed.request_id,
-            server_time: parsed.server_time,
-            toast_msg: parsed.toast_msg,
-            plans: parsed.plans.into_iter().map(|item| item.option).collect(),
-        })
+        Ok(parsed.into_outcome(cache))
     }
 
     /// Sends one explicit route payload to the bound vehicle. Never auto-retries
@@ -1040,6 +1067,30 @@ fn build_route_plan_request(
         },
         filter: HashMap::new(),
     })
+}
+
+impl ParsedRoutePlan {
+    fn into_outcome(
+        self,
+        cache: Option<&crate::departure_features::PlanCache>,
+    ) -> PlanRouteOutcome {
+        let forecast_plan_token = cache.and_then(|c| {
+            c.remember(self.plans.iter().map(|item| {
+                (
+                    item.option.route_id.as_deref(),
+                    item.option.energy_input.as_ref(),
+                    &item.raw_steps,
+                )
+            }))
+        });
+        PlanRouteOutcome {
+            forecast_plan_token,
+            request_id: self.request_id,
+            server_time: self.server_time,
+            toast_msg: self.toast_msg,
+            plans: self.plans.into_iter().map(|item| item.option).collect(),
+        }
+    }
 }
 
 fn parse_route_plan_envelope(
@@ -1442,6 +1493,7 @@ fn convert_plan(
     };
     let option = PlannedRouteOption {
         route_id: route_id.clone(),
+        energy_input: summary_ref.and_then(UpstreamPlanSummary::energy_input),
         tag_desc: tag_desc.clone(),
         drive_distance_desc: drive_distance_desc.clone(),
         drive_duration_desc,
@@ -1469,6 +1521,7 @@ fn convert_plan(
     };
 
     Some(ConvertedPlan {
+        raw_steps: plan.steps,
         upstream_request,
         option,
         summary,
@@ -1924,6 +1977,41 @@ mod tests {
     }
 
     #[test]
+    fn energy_input_keeps_live_driving_seconds_without_counting_charging() {
+        for (distance, driving, charging) in [
+            (19_468, 1_755, 420),
+            (19_001, 1_785, 420),
+            (550_000, 19_800, 1_800),
+        ] {
+            let payload = json!({
+                "drive_distance": distance,
+                "plan_driver_duration": driving,
+                "plan_charge_duration": charging,
+                "total_route_duration": driving + charging
+            });
+            let summary: UpstreamPlanSummary = serde_json::from_value(payload).unwrap();
+            let energy = summary.energy_input().unwrap();
+            assert_eq!(energy.distance_m, f64::from(distance));
+            assert_eq!(energy.duration_s, i64::from(driving));
+        }
+    }
+
+    #[test]
+    fn energy_input_requires_both_numeric_fields_and_plausible_units() {
+        for raw in [
+            json!({"drive_distance": 1000, "plan_drive_duration_desc": "1分钟"}),
+            json!({"drive_distance_desc": "1公里", "plan_driver_duration": 1}),
+            json!({"drive_distance": 0, "plan_driver_duration": 1}),
+            json!({"drive_distance": 1000, "plan_driver_duration": -1}),
+            json!({"drive_distance": 1000, "plan_driver_duration": i32::MAX}),
+            json!({"drive_distance": 1000000, "plan_driver_duration": 1}),
+        ] {
+            let summary: UpstreamPlanSummary = serde_json::from_value(raw).unwrap();
+            assert!(summary.energy_input().is_none());
+        }
+    }
+
+    #[test]
     fn parses_energymap_multi_plan_into_official_send_payload_and_swap_stops() {
         let envelope: Envelope = serde_json::from_value(json!({
             "result_code": "success",
@@ -1937,7 +2025,7 @@ mod tests {
                             "tag_desc": "换电优先",
                             "drive_distance": 325400.6,
                             "drive_distance_desc": "325公里",
-                            "plan_driver_duration": 210,
+                            "plan_driver_duration": 12600,
                             "plan_drive_duration_desc": "3小时30分",
                             "plan_duration_desc": "3小时40分",
                             "plan_charge_count": 2,
@@ -2064,9 +2152,14 @@ mod tests {
         assert_eq!(upstream_val["route_id"], "nio-route-998877");
         assert_eq!(upstream_val["vehicle"]["vehicle_id"], "veh-bound-123");
         assert_eq!(upstream_val["vehicle"]["location"], "117.7,39.01");
-        assert_eq!(upstream_val["driver"]["route_driver_duration"], 210);
+        assert_eq!(upstream_val["driver"]["route_driver_duration"], 12600);
         assert_eq!(upstream_val["driver"]["charge_times"], 2);
         assert_eq!(upstream_val["driver"]["route_distance"], 325400);
+        assert!(upstream_val.get("energy_input").is_none());
+        assert_eq!(
+            serde_json::to_value(&plan.option).unwrap()["energy_input"],
+            json!({"distance_m": 325400.6, "duration_s": 12600})
+        );
 
         let pois = upstream_val["poi_list"].as_array().unwrap();
         assert_eq!(pois.len(), 4);
@@ -2106,6 +2199,56 @@ mod tests {
         );
         assert_eq!(plan.summary.route_id.as_deref(), Some("nio-route-998877"));
         assert_eq!(plan.summary.poi_count, 4);
+        assert!(upstream_val.get("forecast_plan_token").is_none());
+        assert!(upstream_val.get("steps").is_none());
+        assert!(
+            serde_json::to_value(parsed.into_outcome(None))
+                .unwrap()
+                .get("forecast_plan_token")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn planning_token_binds_steps_only_to_the_converted_candidate() {
+        let envelope: Envelope = serde_json::from_value(json!({
+            "result_code":"success",
+            "data":{"plans":[
+                {"route_id":"skipped", "steps":[{"distance": 1000,"is_highway":false}]},
+                {"route_id":"selected", "steps":[{"distance": 1000,"is_highway":true}],
+                 "summary":{"drive_distance": 1000,"plan_driver_duration": 80},
+                 "resources_and_points":[
+                    {"station_type":"orig","poi_name":"start","location":"117.70,39.01","need_send_vehicle":true},
+                    {"station_type":"dest","poi_name":"end","location":"117.71,39.01","need_send_vehicle":true}
+                 ]}
+            ]}
+        })).unwrap();
+        let parsed = parse_route_plan_envelope(
+            "test",
+            Some((39.01, 117.70)),
+            envelope,
+            true,
+            &BrandProfile::nio(),
+        )
+        .unwrap();
+        let cache = crate::departure_features::PlanCache::new(
+            crate::nio_departure_datum::NioDatum::Unverified,
+            false,
+        );
+        let planned = parsed.into_outcome(Some(&cache));
+        assert_eq!(planned.plans.len(), 1);
+        let result = cache
+            .inputs(crate::departure_features::InputsRequest {
+                request_id: "nonce".into(),
+                route_id: "selected".into(),
+                plan_token: planned.forecast_plan_token.unwrap(),
+                departure_at: "2026-12-14T12:00:00+08:00".into(),
+                fetch_weather: false,
+                fetch_terrain: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.segments[0].is_highway, Some(true));
     }
 
     #[test]
@@ -2122,7 +2265,7 @@ mod tests {
                             "tag_desc": "换电优先",
                             "drive_distance": 325400.0,
                             "drive_distance_desc": "325公里",
-                            "plan_driver_duration": 210,
+                            "plan_driver_duration": 12600,
                             "plan_drive_duration_desc": "3小时30分",
                             "plan_duration_desc": "3小时40分",
                             "plan_charge_count": 2,
@@ -2229,8 +2372,9 @@ mod tests {
 
         // Driver and summary reflect pure driving time and only kept user energy stops.
         assert_eq!(upstream_val["driver"]["charge_times"], 1);
-        assert_eq!(upstream_val["driver"]["route_driver_duration"], 210);
+        assert_eq!(upstream_val["driver"]["route_driver_duration"], 12600);
         assert_eq!(plan.option.plan_duration_desc.as_deref(), Some("3小时30分"));
+        assert_eq!(plan.option.energy_input.as_ref().unwrap().duration_s, 12600);
         assert_eq!(plan.option.charge_stations.len(), 1);
         assert_eq!(plan.option.charge_stations[0].name, "用户自选亦庄换电站");
         assert_eq!(

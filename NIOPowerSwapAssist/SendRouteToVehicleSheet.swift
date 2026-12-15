@@ -323,7 +323,7 @@ struct SendRouteToVehicleSheet: View {
     @State private var savePresetName = ""
     @State private var renamingPreset: SavedRoutePreset?
     @State private var renamePresetText = ""
-    @State private var quickSendingPresetID: UUID?
+    @State private var favoritePreviewRevision: UUID?
 
     @State private var switchStatus: SendRouteSwitchStatus?
     @State private var isLoadingSwitch = false
@@ -335,6 +335,7 @@ struct SendRouteToVehicleSheet: View {
     @State private var planError: String?
     @State private var planErrorCode: String?
     @State private var planTask: Task<Void, Never>?
+    @State private var planRevision: UUID?
 
     @State private var nearbyStations: [NearbyStation] = []
     @State private var isLoadingNearbyStations = false
@@ -371,26 +372,34 @@ struct SendRouteToVehicleSheet: View {
         NavigationStack {
             ZStack {
                 AppPalette.canvas.ignoresSafeArea()
-                ScrollView {
-                    VStack(spacing: 14) {
-                        vehicleStatusStrip
-                        if !savedPresets.isEmpty {
-                            savedPresetsCard
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 14) {
+                            vehicleStatusStrip
+                            if !savedPresets.isEmpty {
+                                savedPresetsCard
+                            }
+                            routeComposerCard
+                            if draft.canPlanOrSend {
+                                plannedRouteCard.id("route.details")
+                            }
                         }
-                        routeComposerCard
-                        if draft.canPlanOrSend {
-                            plannedRouteCard
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                        .padding(.bottom, 20)
+                    }
+                    .onChange(of: favoritePreviewRevision) { _, request in
+                        guard request != nil else { return }
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            proxy.scrollTo("route.details", anchor: .top)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 20)
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomActionBar
             }
-            .navigationTitle("发送到车机")
+            .navigationTitle("路线规划")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -407,6 +416,8 @@ struct SendRouteToVehicleSheet: View {
             }
             .onDisappear {
                 planTask?.cancel()
+                planRevision = nil
+                isPlanningRoute = false
             }
             .sheet(item: $pickerTarget) { target in
                 RouteLocationPickerSheet(
@@ -428,7 +439,7 @@ struct SendRouteToVehicleSheet: View {
                     saveCurrentRoutePreset()
                 }
             } message: {
-                Text("将连同途经点、换电站与当前「\(enableEnergyPlanning ? "开启" : "关闭")补能规划」偏好一并保存，支持一键发车机。")
+                Text("将连同途经点、换电站与当前「\(enableEnergyPlanning ? "开启" : "关闭")补能规划」偏好一并保存，下次可直接打开预览。")
             }
             .alert(
                 "重命名常用路线",
@@ -547,7 +558,7 @@ struct SendRouteToVehicleSheet: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()
-                Text("点卡片载入 · 点纸飞机一键发车机")
+                Text("点收藏查看路线与耗电")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -564,11 +575,11 @@ struct SendRouteToVehicleSheet: View {
     }
 
     private func savedPresetTile(_ preset: SavedRoutePreset) -> some View {
-        let isQuickSendingThis = quickSendingPresetID == preset.id
         return HStack(spacing: 10) {
             Button {
                 applySavedPreset(preset)
             } label: {
+                HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(preset.name)
                         .font(.subheadline.weight(.semibold))
@@ -597,28 +608,16 @@ struct SendRouteToVehicleSheet: View {
                     }
                 }
                 .frame(minWidth: 120, maxWidth: 165, alignment: .leading)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                Task { await quickSendPreset(preset) }
-            } label: {
-                Group {
-                    if isQuickSendingThis {
-                        ProgressView().controlSize(.mini).tint(.white)
-                    } else {
-                        Image(systemName: "paperplane.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 }
-                .frame(width: 32, height: 32)
-                .background(AppPalette.blue, in: Circle())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(isSending || !viewModel.isConfigured)
-            .opacity((isSending || !viewModel.isConfigured) ? 0.5 : 1)
-            .accessibilityLabel("一键发送常用路线 \(preset.name)")
+            .disabled(isSending)
+            .accessibilityHint("打开路线预览，不发送到车机")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -628,11 +627,6 @@ struct SendRouteToVehicleSheet: View {
                 applySavedPreset(preset)
             } label: {
                 Label("载入编辑", systemImage: "pencil")
-            }
-            Button {
-                Task { await quickSendPreset(preset) }
-            } label: {
-                Label("一键发送到车机", systemImage: "paperplane.fill")
             }
             Button {
                 renamePresetText = preset.name
@@ -1248,15 +1242,25 @@ struct SendRouteToVehicleSheet: View {
                                 .foregroundStyle(.orange)
                         }
 
+                        PowerForecastEntry(
+                            plan: plan, planRequestID: plannedOutcome?.requestID,
+                            planToken: plannedOutcome?.forecastPlanToken,
+                            scope: .init(baseURLString: viewModel.baseURLString,
+                                         vehicleID: viewModel.dashboard?.vehicleID ?? viewModel.vehicleProfile?.vehicleID),
+                            fetch: viewModel.fetchDepartureRouteFeatures
+                        )
+                        .id(viewModel.monitorConfigurationRevision)
+                        .disabled(isSending)
+
                         // Prefer rich `card_steps` (includes per-stop charging/swap duration & SOC).
                         if !plan.steps.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
+                            LazyVStack(alignment: .leading, spacing: 8) {
                                 Text(enableEnergyPlanning ? "全程补能与节点详情" : "将发送至车机的路线节点")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                ForEach(Array(plan.steps.enumerated()), id: \.offset) { index, step in
+                                ForEach(plan.steps.indices, id: \.self) { index in
                                     plannedStepRow(
-                                        step,
+                                        plan.steps[index],
                                         isFirst: index == 0,
                                         isLast: index == plan.steps.count - 1
                                     )
@@ -1264,12 +1268,12 @@ struct SendRouteToVehicleSheet: View {
                             }
                             .padding(.top, 2)
                         } else if !plan.poiList.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
+                            LazyVStack(alignment: .leading, spacing: 8) {
                                 Text(enableEnergyPlanning ? "车机将接收的完整节点（含沿途补能）" : "车机将接收的路线节点")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.secondary)
-                                ForEach(Array(plan.poiList.enumerated()), id: \.offset) { _, node in
-                                    plannedNodeFallbackRow(node, stations: plan.chargeStations)
+                                ForEach(plan.poiList.indices, id: \.self) { index in
+                                    plannedNodeFallbackRow(plan.poiList[index], stations: plan.chargeStations)
                                 }
                             }
                             .padding(.top, 2)
@@ -1493,7 +1497,7 @@ struct SendRouteToVehicleSheet: View {
 
     private var bottomSummaryLine: String {
         if !draft.canPlanOrSend {
-            return "请先选择目的地，可按需添加途经点或点上方常用路线一键发送"
+            return "先选目的地，或点上方常用路线查看预览"
         }
         if isPlanningRoute {
             return enableEnergyPlanning
@@ -1651,77 +1655,22 @@ struct SendRouteToVehicleSheet: View {
     }
 
     private func applySavedPreset(_ preset: SavedRoutePreset) {
+        guard !isSending else { return }
         draft = preset.draft
         preferredPlanTag = preset.preferredPlanTag
         enableEnergyPlanning = preset.enableEnergyPlanning
         routeStore.defaultEnableEnergyPlanning = preset.enableEnergyPlanning
         savedPresets = routeStore.markUsed(id: preset.id)
         onRouteDraftChanged()
-    }
-
-    private func quickSendPreset(_ preset: SavedRoutePreset) async {
-        guard !isSending, viewModel.isConfigured else { return }
-        // Sync UI composer to the preset so user clearly sees what was sent
-        // and any server confirmation popup matches the displayed route.
-        draft = preset.draft
-        preferredPlanTag = preset.preferredPlanTag
-        enableEnergyPlanning = preset.enableEnergyPlanning
-        routeStore.defaultEnableEnergyPlanning = preset.enableEnergyPlanning
-        savedPresets = routeStore.markUsed(id: preset.id)
-        planTask?.cancel()
-        plannedOutcome = nil
-        planError = nil
-        planErrorCode = nil
-        feedback = nil
-        clearConfirmationOnly()
-
-        isSending = true
-        quickSendingPresetID = preset.id
-        defer {
-            isSending = false
-            quickSendingPresetID = nil
-        }
-
-        let pois = preset.draft.buildRequestPOIs()
-        guard !pois.isEmpty else { return }
-
-        do {
-            let payload: SendRouteInput
-            if let tag = nonEmpty(preset.preferredPlanTag),
-               let planResult = try? await viewModel.planRouteToVehicle(
-                   pois,
-                   includeChargeStops: preset.enableEnergyPlanning
-               ),
-               !planResult.plans.isEmpty {
-                plannedOutcome = planResult
-                let idx = planResult.plans.firstIndex {
-                    nonEmpty($0.tagDesc) == tag
-                } ?? 0
-                selectedPlanIndex = idx
-                let chosen = planResult.plans[idx]
-                payload = SendRouteInput(
-                    poiList: chosen.poiList,
-                    driver: chosen.driver,
-                    routeID: chosen.routeID,
-                    includeChargeStops: preset.enableEnergyPlanning
-                )
-            } else {
-                payload = SendRouteInput(
-                    poiList: pois,
-                    includeChargeStops: preset.enableEnergyPlanning
-                )
-            }
-            let outcome = try await viewModel.sendRouteToVehicle(payload)
-            applyOutcome(outcome)
-        } catch {
-            applyError(error)
-        }
+        favoritePreviewRevision = UUID()
     }
 
     private func onEnergyPlanningToggled(_ enabled: Bool) {
         feedback = nil
         clearConfirmationOnly()
         planTask?.cancel()
+        planRevision = nil
+        isPlanningRoute = false
         plannedOutcome = nil
         selectedPlanIndex = 0
         planError = nil
@@ -1747,10 +1696,9 @@ struct SendRouteToVehicleSheet: View {
                 handlePopupChoice(action: popup.rightBtnAction)
             }
         }
-        if leftTitle == nil && rightTitle == nil {
-            Button("知道了", role: .cancel) {
-                clearConfirmationOnly()
-            }
+        Button("暂不发送", role: .cancel) {
+            // Discard only the send confirmation; keep the route and estimate.
+            clearConfirmationOnly()
         }
     }
 
@@ -1784,6 +1732,8 @@ struct SendRouteToVehicleSheet: View {
         feedback = nil
         clearConfirmationOnly()
         planTask?.cancel()
+        planRevision = nil
+        isPlanningRoute = false
         plannedOutcome = nil
         selectedPlanIndex = 0
         planError = nil
@@ -1795,28 +1745,36 @@ struct SendRouteToVehicleSheet: View {
 
     private func scheduleRoutePlanPreview() {
         planTask?.cancel()
+        planRevision = nil
+        isPlanningRoute = false
         let pois = draft.buildRequestPOIs()
         guard !pois.isEmpty, viewModel.isConfigured else { return }
+        let revision = UUID()
+        planRevision = revision
         let includeChargeStops = enableEnergyPlanning
+        isPlanningRoute = true
         planTask = Task {
-            await performRoutePlanPreview(pois: pois, includeChargeStops: includeChargeStops)
+            await performRoutePlanPreview(pois: pois, includeChargeStops: includeChargeStops, revision: revision)
         }
     }
 
     private func performRoutePlanPreview(
         pois: [SendRoutePoiInput],
-        includeChargeStops: Bool
+        includeChargeStops: Bool,
+        revision: UUID
     ) async {
-        isPlanningRoute = true
+        guard !Task.isCancelled, planRevision == revision else { return }
         planError = nil
         planErrorCode = nil
-        defer { isPlanningRoute = false }
+        defer {
+            if planRevision == revision { isPlanningRoute = false }
+        }
         do {
             let outcome = try await viewModel.planRouteToVehicle(
                 pois,
                 includeChargeStops: includeChargeStops
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, planRevision == revision else { return }
             plannedOutcome = outcome
             if let preferred = nonEmpty(preferredPlanTag),
                let matchedIndex = outcome.plans.firstIndex(where: { nonEmpty($0.tagDesc) == preferred }) {
@@ -1825,7 +1783,7 @@ struct SendRouteToVehicleSheet: View {
                 selectedPlanIndex = 0
             }
         } catch {
-            guard !Task.isCancelled, !error.isTaskCancellation else { return }
+            guard !Task.isCancelled, planRevision == revision, !error.isTaskCancellation else { return }
             if case let BackendClientError.serverFailure(code, _, _) = error {
                 planErrorCode = code
             }

@@ -120,6 +120,8 @@ HTTPS 反向代理，保留 `API_KEY`，不要直接暴露 Rust 端口。
 | `VEHICLE_UNLOCKED_POLL_INTERVAL_SECONDS` | `3` | 未锁车或锁车状态未知时的车辆状态检查间隔；优先于旧变量 `VEHICLE_POLL_INTERVAL_SECONDS` |
 | `VEHICLE_LOCKED_POLL_INTERVAL_SECONDS` | `20` | 已锁车时的车辆状态检查间隔；请求失败后也以此间隔重试 |
 | `NIO_TRIP_ENERGY_TIME` | `03:00` | 每日最近 100 公里行程能耗缓存计算时间，Asia/Shanghai HH:MM |
+| `NIO_DEPARTURE_ENERGY_ENABLED` | `false` | 设置为 `1` 或 `true` 并重启，启用出发前能耗试算；所有租户共用此开关，分别鉴权 |
+| `NIO_DEPARTURE_WEATHER_ENABLED` | `false` | 设置为 `1` 或 `true` 允许按单次授权查沿线气温；仅天气查询需要此开关 |
 | `POST_SWAP_POLL_COUNT` | `60` | 退出换电状态后继续复查站点的次数；实际时长随锁车状态变化 |
 | `SERVICE_ORDER_POLL_INTERVAL_SECONDS` | `15` | 进行中服务订单轮询间隔 |
 | `MATCH_WINDOW_SECONDS` | `1800` | 订单与候选快照的最大匹配时间差 |
@@ -296,6 +298,36 @@ iPhone 搜索页在打开时同步站点目录，有效期为 6 小时。输入�
 迁移 `0011_swap_station_coordinates.sql` 为站点目录增加可空的 `latitude`、`longitude`。
 服务启动且已配置 `STATION_URL_TEMPLATE` 时，会顺序查询所有缺坐标的存量站点并补全；单站失败不会
 中断其他站点，下一次启动会继续处理仍缺坐标的记录。
+
+### 出发前能耗试算（默认关闭）
+
+1. 在服务端配置 `API_KEY` 和 `NIO_DEPARTURE_ENERGY_ENABLED=1`，重启服务。即使本机部署，试算也要求普通 API Key，不需要车控密钥。
+2. 调用现有的 `POST /api/v1/vehicle/route/plan`，从所选方案的 `energy_input` 取 `distance_m`（米）和 `duration_s`（驾驶秒数）。上游没给出可靠的数值时会省略此字段。不要把含补能停留的总时长当作驾驶时长，也不要从展示文案倒推距离。
+3. 用 `POST /api/v1/vehicle/route/energy-preview` 试算。保持与规划相同的租户前缀和认证头，发送 `Content-Type: application/json`，正文上限 128 KiB。每次试算换一个 `request_id`，只展示当前请求对应的结果。下面是**示例假设**，不是任何车型的实测参数：
+
+```json
+{
+  "request_id": "estimate-1", "departure_at": "2026-12-14T18:12:00+08:00",
+  "route": {
+    "route_id": "plan-1", "source": "nio_summary",
+    "distance_m": 123456, "duration_s": 7200, "segments": []
+  },
+  "vehicle": {
+    "mass_kg": 2200, "payload_kg": 0, "rolling_coefficient": 0.01,
+    "cd_area_m2": 0.65, "accessory_cd_area_m2": 0,
+    "drive_efficiency": 0.9, "regen_efficiency": 0.65,
+    "max_accepted_regen_kw": 35, "base_aux_kw": 0.5,
+    "climate_mode": "auto", "heat_below_c": 10, "cool_above_c": 20,
+    "parked_minutes": null, "preconditioned": false
+  },
+  "weather": { "temperature_c": 12, "fetch_weather": false, "points": [] }
+}
+```
+
+- **结果**：`scenario_estimate` 的 `estimate_kwh` 为整趟耗电，`low_kwh`、`high_kwh` 是两种假设下的范围，不是置信区间。需要空调但缺气温时，只给范围，点估计和空调项为 `null`。遇到限速与时长冲突等情况会返回 `insufficient_data`，请查看 `missing_inputs`。本版未按个车标定，不推算到达电量，也不替用户做补能决定。
+- **路线**：`nio_summary` 只用数值摘要，未知的坡度、红绿灯等会列明缺失。另有分段数据时可用 `road_segments`，按行驶顺序传 1–256 段，详见 [OpenAPI](openapi.json) 中的 `RoadSegment`。本接口不查询导航、车况或历史行程，不发车机、不下单、不写数据库。原有路线规划与发送无需启用试算。
+- **天气**：手工温度优先。只有另开天气开关、用户同意本次查询（`fetch_weather=true`）、空调未关闭且没有手工温度时，才会用 1–3 个采样点查询 [Open-Meteo](https://open-meteo.com/en/docs)。服务端将经纬度舍入到小数点后一位，按各点的预计经过时刻插值并取平均；不向第三方发送账号、车辆、路线 ID 或出发时刻。取数范围为 UTC 当天起七个日历日，出发时间最多已过一小时；超范围、超时或失败时按已有输入估算。`weather_fetched_at` 是取数时间，不代表预报发布时间。使用免费服务前请核对[非商业用途、配额及 CC BY 4.0 署名要求](https://open-meteo.com/en/terms)。
+- **排查**：401 检查普通 API Key，404 `departure_forecast_disabled` 检查开关并重启，400 检查字段与单位，413 减小正文。
 
 ### 车辆控制（默认关闭）
 
