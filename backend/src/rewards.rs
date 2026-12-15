@@ -11,13 +11,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::config::VehicleConfig;
-
-const COUPON_ORIGIN: &str = "https://gateway-front-external.nio.com";
-const COUPON_PATH: &str = "/moat/10086/n/c/uds/api/coupon/list";
-const CHECKIN_ORIGIN: &str = "https://app.nio.com";
-const CHECKIN_PATH: &str = "/c/award_cn/checkin";
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
+use crate::{brand::BrandProfile, config::VehicleConfig};
 
 #[derive(Clone)]
 pub struct NioRewardsClient {
@@ -88,9 +82,10 @@ struct Envelope {
 
 impl NioRewardsClient {
     pub fn new(profile: VehicleConfig) -> Result<Self, RewardsError> {
+        let user_agent = profile.brand.rewards_user_agent(&profile.app_version);
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
-            .user_agent(format!("NIO/{}", profile.app_version))
+            .user_agent(user_agent)
             .build()
             .map_err(|error| RewardsError::Request(error.without_url()))?;
         Ok(Self {
@@ -104,7 +99,12 @@ impl NioRewardsClient {
         limit: u32,
         offset: u32,
     ) -> Result<AvailableCouponsPage, RewardsError> {
-        let url = coupon_url(limit, offset, &self.profile.app_version)?;
+        let url = coupon_url(
+            &self.profile.brand,
+            limit,
+            offset,
+            &self.profile.app_version,
+        )?;
         let bearer_token = self.profile.current_bearer_token();
         let response = self
             .http
@@ -245,9 +245,14 @@ async fn read_data(response: reqwest::Response) -> Result<Value, RewardsError> {
     envelope.data.ok_or(RewardsError::InvalidResponse)
 }
 
-fn coupon_url(limit: u32, offset: u32, app_version: &str) -> Result<Url, RewardsError> {
-    let mut url = Url::parse(COUPON_ORIGIN).map_err(|_| RewardsError::InvalidUrl)?;
-    url.set_path(COUPON_PATH);
+fn coupon_url(
+    brand: &BrandProfile,
+    limit: u32,
+    offset: u32,
+    app_version: &str,
+) -> Result<Url, RewardsError> {
+    let mut url = Url::parse(&brand.gateway_origin).map_err(|_| RewardsError::InvalidUrl)?;
+    url.set_path(&brand.coupon_path);
     url.query_pairs_mut()
         .append_pair("hash_type", "sha256")
         .append_pair("status", "available")
@@ -265,8 +270,8 @@ fn checkin_url(
     bearer_token: &str,
     timestamp: i64,
 ) -> Result<Url, RewardsError> {
-    let mut url = Url::parse(CHECKIN_ORIGIN).map_err(|_| RewardsError::InvalidUrl)?;
-    url.set_path(CHECKIN_PATH);
+    let mut url = Url::parse(&profile.brand.app_origin).map_err(|_| RewardsError::InvalidUrl)?;
+    url.set_path(&profile.brand.checkin_path);
     let mut pairs = vec![
         ("hash_type", "sha256".to_owned()),
         (
@@ -287,7 +292,10 @@ fn checkin_url(
         .map(|(key, value)| format!("{key}={value}"))
         .collect::<Vec<_>>()
         .join("&");
-    let material = format!("POST{CHECKIN_PATH}?{canonical}{SIGNING_SALT}Bearer {bearer_token}");
+    let material = format!(
+        "POST{}?{canonical}{}Bearer {bearer_token}",
+        profile.brand.checkin_path, profile.brand.signing_salt
+    );
     let sign = format!("{:x}", Sha256::digest(material.as_bytes()));
     pairs.push(("sign", sign));
     url.query_pairs_mut().extend_pairs(pairs);
@@ -300,9 +308,10 @@ mod tests {
 
     #[test]
     fn coupon_query_is_fixed_to_available_wallet_items() {
-        let url = coupon_url(10, 20, "6.9.6").unwrap();
+        let brand = BrandProfile::nio();
+        let url = coupon_url(&brand, 10, 20, "6.9.6").unwrap();
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-        assert_eq!(url.path(), COUPON_PATH);
+        assert_eq!(url.path(), brand.coupon_path);
         assert_eq!(query.get("status"), Some(&"available".to_owned()));
         assert_eq!(query.get("offset"), Some(&"20".to_owned()));
         assert_eq!(query.get("count"), Some(&"10".to_owned()));
@@ -348,10 +357,11 @@ mod tests {
             region: "cn".to_owned(),
             language: "zh-CN".to_owned(),
             vin_code: None,
+            brand: BrandProfile::nio(),
         };
         let url = checkin_url(&profile, &profile.current_bearer_token(), 1_793_344_197).unwrap();
         let query: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
-        assert_eq!(url.path(), CHECKIN_PATH);
+        assert_eq!(url.path(), profile.brand.checkin_path);
         assert_eq!(query.get("hash_type"), Some(&"sha256".to_owned()));
         assert_eq!(query.get("lang"), Some(&"zh_cn".to_owned()));
         assert_eq!(

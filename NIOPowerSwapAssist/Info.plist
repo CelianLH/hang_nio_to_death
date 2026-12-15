@@ -2,6 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于优先更新所在省份的换电站目录。只向换电站后端发送省级代码，不发送手机坐标。</string>
+	<key>NSLocationDefaultAccuracyReduced</key>
+	<true/>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

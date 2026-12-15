@@ -38,7 +38,6 @@ use zeroize::Zeroizing;
 
 use crate::{config::VehicleConfig, pin_secret};
 
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
 const PIN_SALTS: [&str; 10] = [
     "2976ae25f6b04f719f351e2fd890fa50",
     "ed8abe8d1fc3456a8a1e366151c2a6b7",
@@ -182,7 +181,7 @@ pub struct ActionOutcome {
     pub mirrors: Option<&'static str>,
 }
 
-const APP_ORIGIN: &str = "https://app.nio.com";
+// ONVO mTLS control endpoint (`tsp-alps.nio.com:4430`) and leaf pinning are deferred to P3.
 const CONTROL_ORIGIN: &str = "https://icar.nio.com:4430";
 const CONTROL_LEAF_SHA256: &str =
     "4dc4fd9558e3aa8932934e40539515066852b0930375d4bfb2fd18132527d673";
@@ -294,10 +293,7 @@ impl ControlRuntime {
         let cert_pem = bounded_file(&cert_path)?;
         let key_pem = bounded_file(&key_path)?;
         let ca_pem = bounded_file(&ca_path)?;
-        let user_agent = format!(
-            "NextevCar/{} (independent Rust client)",
-            profile.app_version
-        );
+        let user_agent = profile.brand.control_user_agent(&profile.app_version);
         let mut roots = RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&ca_pem) {
             roots
@@ -533,8 +529,8 @@ impl ControlClient {
         let payload = self
             .request(
                 Method::GET,
-                APP_ORIGIN,
-                "/app/api/icar/v2/switch/cars",
+                self.profile.brand.switch_cars_origin(),
+                &self.profile.brand.switch_cars_path,
                 &[],
                 None,
                 &[],
@@ -635,7 +631,7 @@ impl ControlClient {
         let payload = self
             .request(
                 Method::GET,
-                APP_ORIGIN,
+                &self.profile.brand.app_origin,
                 "/acc/2/get_encryption",
                 &[("nonce".into(), nonce)],
                 None,
@@ -1167,7 +1163,7 @@ fn signed_url_with_token(
         method.to_ascii_uppercase(),
         path,
         canonical.join("&"),
-        SIGNING_SALT,
+        config.brand.signing_salt,
         bearer_token
     );
     let sign = format!("{:x}", Md5::digest(material.as_bytes()));
@@ -1292,6 +1288,7 @@ mod tests {
             region: "cn".into(),
             language: "zh-CN".into(),
             vin_code: None,
+            brand: crate::brand::BrandProfile::nio(),
         }
     }
 

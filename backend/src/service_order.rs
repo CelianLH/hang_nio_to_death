@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use url::Url;
 
 use crate::{
+    brand::BrandProfile,
     config::{ServiceOrderConfig, StationConfig, StationTemplateConfig, VehicleConfig},
     events::EventHub,
     live_activity_push::LiveActivityCoordinator,
@@ -17,15 +18,13 @@ use crate::{
         StationQueueStatus, SwapPaymentItem,
     },
     poller::{Poller, StationTarget},
-    provider::{NioStationProvider, ProviderError, decrypt_payload},
+    provider::{NioStationProvider, ProviderError, decrypt_payload_with},
     store::{Store, StoreError},
-    vehicle::sign_url,
+    vehicle::sign_url_for_brand,
 };
 
 const SWAP_ORDER_TYPE: &str = "pe_shaman_change";
 const HISTORY_POLL_INTERVAL: Duration = Duration::from_secs(10 * 60);
-const ORDER_DETAIL_ORIGIN: &str = "https://app.nio.com";
-const ORDER_DETAIL_PATH_PREFIX: &str = "/app/api/pe/v1/swap/order/";
 const ORDER_DETAIL_BACKFILL_LIMIT: usize = 20;
 const ESTIMATED_MINUTES_PER_VEHICLE: u32 = 5;
 
@@ -233,9 +232,13 @@ impl ServiceOrderProvider {
                 "swap-order detail order number is invalid".to_owned(),
             ));
         }
-        let mut url = Url::parse(ORDER_DETAIL_ORIGIN).map_err(|_| ServiceOrderError::InvalidUrl)?;
+        let mut url =
+            Url::parse(&config.brand.app_origin).map_err(|_| ServiceOrderError::InvalidUrl)?;
         let suffix = suffix.map(|value| format!("/{value}")).unwrap_or_default();
-        url.set_path(&format!("{ORDER_DETAIL_PATH_PREFIX}{order_no}{suffix}"));
+        url.set_path(&format!(
+            "{}{order_no}{suffix}",
+            config.brand.order_detail_path_prefix
+        ));
         url.query_pairs_mut()
             .append_pair("app_id", &config.app_id)
             .append_pair("app_ver", &config.app_version)
@@ -243,7 +246,7 @@ impl ServiceOrderProvider {
             .append_pair("lang", &config.language)
             .append_pair("region", &config.region);
         let bearer_token = config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
+        let url = sign_url_for_brand(url, &bearer_token, Utc::now().timestamp(), &config.brand);
         let response = client
             .get(url)
             .bearer_auth(&bearer_token)
@@ -279,7 +282,7 @@ impl ServiceOrderProvider {
                 .unwrap_or("swap-order detail request failed");
             return Err(ServiceOrderError::InvalidPayload(message.to_owned()));
         }
-        swap_order_response_data(payload).map(Some)
+        swap_order_response_data_with(payload, &config.brand).map(Some)
     }
 }
 
@@ -563,13 +566,17 @@ impl ServiceOrderMonitor {
             .station_name
             .clone()
             .unwrap_or_else(|| station_id.to_owned());
-        NioStationProvider::new(StationConfig {
+        let mut provider = NioStationProvider::new(StationConfig {
             key: station_id.to_owned(),
             name,
             url,
             headers: template.headers.clone(),
-        })
-        .map(Some)
+            brand: template.brand.clone(),
+        })?;
+        if let Some(token) = template.bearer_token.clone() {
+            provider = provider.with_bearer_token(token);
+        }
+        Ok(Some(provider))
     }
 
     async fn capture_baseline(
@@ -827,15 +834,20 @@ fn value_at_any_key<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Value> {
     keys.iter().find_map(|key| value.get(*key))
 }
 
-fn swap_order_response_data(payload: Value) -> Result<Value, ServiceOrderError> {
+fn swap_order_response_data_with(
+    payload: Value,
+    brand: &BrandProfile,
+) -> Result<Value, ServiceOrderError> {
     match payload.get("data") {
         Some(Value::Object(_)) | Some(Value::Array(_)) => Ok(payload["data"].clone()),
         Some(Value::String(ciphertext)) => {
-            let decrypted = decrypt_payload(ciphertext).map_err(|_| {
-                ServiceOrderError::InvalidPayload(
-                    "swap-order response data cannot be decrypted".to_owned(),
-                )
-            })?;
+            let decrypted =
+                decrypt_payload_with(ciphertext, &brand.response_aes_key, &brand.response_aes_iv)
+                    .map_err(|_| {
+                    ServiceOrderError::InvalidPayload(
+                        "swap-order response data cannot be decrypted".to_owned(),
+                    )
+                })?;
             serde_json::from_slice(&decrypted).map_err(|_| {
                 ServiceOrderError::InvalidPayload(
                     "decrypted swap-order response is invalid".to_owned(),

@@ -1,35 +1,29 @@
 use chrono::{DateTime, TimeZone, Utc};
-use md5::{Digest, Md5};
 use reqwest::{Client, StatusCode, header};
 use serde::Deserialize;
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::{sync::Semaphore, task::JoinSet};
 use url::Url;
 
+use crate::brand::{Brand, BrandProfile, SignHashType};
 use crate::config::VehicleConfig;
 use crate::models::{
     StoredVehicleProfile, VehicleChargingSample, VehicleProfile, VehicleSnapshot, VehicleTrip,
     VehicleTripLocation, VehicleTripPage, VehicleTripTrack, VehicleTripTrackPoint,
 };
 
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
 /// The journey detail track arrives at roughly one sample per 10 s; a long
 /// trip can legitimately exceed a thousand points. Anything above this bound is
 /// treated as a malformed response rather than stored.
 const MAX_TRACK_POINTS: usize = 5_000;
-const STATUS_ORIGIN: &str = "https://icar.nio.com";
-const WIDGET_INFO_URL: &str = "https://app.nio.com/app/api/icar/v2/widget/info";
-const SWITCH_CARS_URL: &str = "https://app.nio.com/app/api/icar/v2/switch/cars";
 /// A vehicle image is a small PNG/JPEG. Anything larger is refused rather than
 /// written to the database.
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const WIDGET_FUNCTIONS: &str =
     "rvs_set_doorlock,rvs_set_air_conditioner,rvs_set_tailgate,rvs_exe_findme";
-const USER_AGENT: &str =
-    "VehicleWidgetExtension/6.9.0 (com.do1.WeiLaiApp.NIOVehicleWidget; build:2672) Alamofire/5.9.1";
 const JOURNEY_DETAIL_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
@@ -71,15 +65,20 @@ impl NioVehicleClient {
         self.config.update_bearer_token(token);
     }
 
+    pub fn bearer_token(&self) -> crate::config::SharedBearerToken {
+        self.config.bearer_token.clone()
+    }
+
     #[cfg(test)]
     pub fn current_bearer_token(&self) -> String {
         self.config.current_bearer_token()
     }
 
     pub fn new(config: VehicleConfig) -> Result<Self, VehicleError> {
+        let user_agent = config.brand.vehicle_user_agent(&config.app_version);
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(20))
-            .user_agent(USER_AGENT)
+            .user_agent(user_agent)
             .build()
             .map_err(VehicleError::Request)?;
         Ok(Self { client, config })
@@ -87,8 +86,8 @@ impl NioVehicleClient {
 
     pub async fn status(&self) -> Result<Value, VehicleError> {
         let raw_url = format!(
-            "{STATUS_ORIGIN}/api/2/rvs/vehicle/{}/status",
-            self.config.vehicle_id
+            "{}/api/2/rvs/vehicle/{}/status",
+            self.config.brand.status_origin, self.config.vehicle_id
         );
         let mut url = Url::parse(&raw_url).map_err(|_| VehicleError::InvalidUrl)?;
         url.query_pairs_mut()
@@ -106,12 +105,19 @@ impl NioVehicleClient {
             .append_pair("app_ver", &self.config.app_version)
             .append_pair("region", &self.config.region);
         let bearer_token = self.config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
-        self.get(url, &bearer_token, true).await
+        let url = sign_url_for_brand(
+            url,
+            &bearer_token,
+            Utc::now().timestamp(),
+            &self.config.brand,
+        );
+        self.get(url, &bearer_token, self.config.brand.brand == Brand::Nio)
+            .await
     }
 
     pub async fn widget_info(&self) -> Result<Value, VehicleError> {
-        let mut url = Url::parse(WIDGET_INFO_URL).map_err(|_| VehicleError::InvalidUrl)?;
+        let mut url = Url::parse(&self.config.brand.widget_info_url())
+            .map_err(|_| VehicleError::InvalidUrl)?;
         url.query_pairs_mut()
             .append_pair("app_id", &self.config.app_id)
             .append_pair("app_ver", &self.config.app_version)
@@ -122,7 +128,12 @@ impl NioVehicleClient {
             .append_pair("widget_size", "large")
             .append_pair("widget_functions", WIDGET_FUNCTIONS);
         let bearer_token = self.config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
+        let url = sign_url_for_brand(
+            url,
+            &bearer_token,
+            Utc::now().timestamp(),
+            &self.config.brand,
+        );
         self.get(url, &bearer_token, false).await
     }
 
@@ -132,8 +143,8 @@ impl NioVehicleClient {
         query_time: Option<i64>,
     ) -> Result<JourneyPage, VehicleError> {
         let raw_url = format!(
-            "{STATUS_ORIGIN}/api/1/vehicle/{}/journey_merge/timing_journeys",
-            self.config.vehicle_id
+            "{}/api/1/vehicle/{}/journey_merge/timing_journeys",
+            self.config.brand.status_origin, self.config.vehicle_id
         );
         let mut url = Url::parse(&raw_url).map_err(|_| VehicleError::InvalidUrl)?;
         url.query_pairs_mut()
@@ -148,7 +159,12 @@ impl NioVehicleClient {
         url.query_pairs_mut()
             .append_pair("query_time", &query_time.to_string());
         let bearer_token = self.config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
+        let url = sign_url_for_brand(
+            url,
+            &bearer_token,
+            Utc::now().timestamp(),
+            &self.config.brand,
+        );
         let payload = self.get(url, &bearer_token, false).await?;
         let page = trip_page_from_payload(payload)?;
         Ok(self.enrich_journey_details(page).await)
@@ -218,8 +234,8 @@ impl NioVehicleClient {
 
     async fn journey_details(&self, journey_id: &str) -> Result<JourneyDetails, VehicleError> {
         let raw_url = format!(
-            "{STATUS_ORIGIN}/api/1/vehicle/{}/journey_merge/{journey_id}",
-            self.config.vehicle_id
+            "{}/api/1/vehicle/{}/journey_merge/{journey_id}",
+            self.config.brand.status_origin, self.config.vehicle_id
         );
         let mut url = Url::parse(&raw_url).map_err(|_| VehicleError::InvalidUrl)?;
         url.query_pairs_mut()
@@ -232,7 +248,12 @@ impl NioVehicleClient {
             url.query_pairs_mut().append_pair("account_id", account_id);
         }
         let bearer_token = self.config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
+        let url = sign_url_for_brand(
+            url,
+            &bearer_token,
+            Utc::now().timestamp(),
+            &self.config.brand,
+        );
         let payload = self.get(url, &bearer_token, false).await?;
         if payload.get("result_code").and_then(Value::as_str) != Some("success") {
             return Err(VehicleError::JourneyApi(
@@ -251,7 +272,8 @@ impl NioVehicleClient {
     /// Every car on the account. The App shows one; this backend keeps the one
     /// whose id matches `NIO_VEHICLE_ID`.
     pub async fn switch_cars(&self) -> Result<Vec<NioCar>, VehicleError> {
-        let mut url = Url::parse(SWITCH_CARS_URL).map_err(|_| VehicleError::InvalidUrl)?;
+        let mut url = Url::parse(&self.config.brand.switch_cars_url())
+            .map_err(|_| VehicleError::InvalidUrl)?;
         url.query_pairs_mut()
             .append_pair("app_id", &self.config.app_id)
             .append_pair("app_ver", &self.config.app_version)
@@ -259,7 +281,12 @@ impl NioVehicleClient {
             .append_pair("lang", &self.config.language)
             .append_pair("device_id", &self.config.device_id);
         let bearer_token = self.config.current_bearer_token();
-        let url = sign_url(url, &bearer_token, Utc::now().timestamp());
+        let url = sign_url_for_brand(
+            url,
+            &bearer_token,
+            Utc::now().timestamp(),
+            &self.config.brand,
+        );
         let payload = self.get(url, &bearer_token, false).await?;
         switch_cars_from_payload(payload)
     }
@@ -378,14 +405,69 @@ pub struct JourneyPage {
 #[derive(Debug, Deserialize)]
 struct NioSwitchCarsResponse {
     result_code: String,
-    data: Option<NioSwitchCarsData>,
+    data: Option<NioSwitchCarsPayload>,
     debug_msg: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum NioSwitchCarsPayload {
+    Wrapped(NioSwitchCarsData),
+    List(Vec<RawNioCar>),
 }
 
 #[derive(Debug, Deserialize)]
 struct NioSwitchCarsData {
     #[serde(default)]
-    cars: Vec<NioCar>,
+    cars: Vec<RawNioCar>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawNioCar {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    auth_display_name: Option<String>,
+    #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    vehicle_id: Option<String>,
+    #[serde(default)]
+    color: Option<String>,
+    #[serde(default, rename = "vehicle_profile")]
+    profile: Option<NioCarProfile>,
+}
+
+impl From<RawNioCar> for NioCar {
+    fn from(raw: RawNioCar) -> Self {
+        let profile = match raw.profile {
+            Some(mut nested) => {
+                if nested.vehicle_id.is_none() {
+                    nested.vehicle_id = raw.vehicle_id;
+                }
+                if nested.color.is_none() {
+                    nested.color = raw.color;
+                }
+                Some(nested)
+            }
+            None if raw.vehicle_id.is_some() || raw.color.is_some() => Some(NioCarProfile {
+                vehicle_id: raw.vehicle_id,
+                color: raw.color,
+                nick_name: None,
+            }),
+            None => None,
+        };
+        Self {
+            display_name: raw.display_name.or(raw.auth_display_name),
+            model_type: raw.model_type,
+            image: raw.image.or(raw.resource),
+            profile,
+        }
+    }
 }
 
 /// One car in the account's switch/cars list.
@@ -427,7 +509,12 @@ fn switch_cars_from_payload(payload: Value) -> Result<Vec<NioCar>, VehicleError>
             response.debug_msg.unwrap_or(response.result_code),
         ));
     }
-    Ok(response.data.map(|data| data.cars).unwrap_or_default())
+    let raw_cars = match response.data {
+        Some(NioSwitchCarsPayload::Wrapped(data)) => data.cars,
+        Some(NioSwitchCarsPayload::List(cars)) => cars,
+        None => Vec::new(),
+    };
+    Ok(raw_cars.into_iter().map(NioCar::from).collect())
 }
 
 /// The image is keyed by its upstream URL: as long as it does not change and the
@@ -923,7 +1010,48 @@ pub fn charging_state(payload: &Value) -> Option<bool> {
     value_as_i64(status.get("soc_status")?.get("charge_state")?).map(|state| state == 1)
 }
 
-pub(crate) fn sign_url(mut url: Url, bearer_token: &str, timestamp: i64) -> Url {
+#[cfg(test)]
+pub(crate) fn sign_url(url: Url, bearer_token: &str, timestamp: i64) -> Url {
+    sign_url_with_salt(url, bearer_token, timestamp, crate::brand::NIO_SIGNING_SALT)
+}
+
+pub(crate) fn sign_url_for_brand(
+    url: Url,
+    bearer_token: &str,
+    timestamp: i64,
+    brand: &BrandProfile,
+) -> Url {
+    sign_url_with_hash(
+        url,
+        bearer_token,
+        timestamp,
+        &brand.signing_salt,
+        brand.sign_hash_type,
+    )
+}
+
+pub(crate) fn sign_url_with_salt(
+    url: Url,
+    bearer_token: &str,
+    timestamp: i64,
+    signing_salt: &str,
+) -> Url {
+    sign_url_with_hash(
+        url,
+        bearer_token,
+        timestamp,
+        signing_salt,
+        SignHashType::Md5,
+    )
+}
+
+fn sign_url_with_hash(
+    mut url: Url,
+    bearer_token: &str,
+    timestamp: i64,
+    signing_salt: &str,
+    hash_type: SignHashType,
+) -> Url {
     let mut pairs = url
         .query_pairs()
         .filter(|(name, _)| {
@@ -932,6 +1060,11 @@ pub(crate) fn sign_url(mut url: Url, bearer_token: &str, timestamp: i64) -> Url 
         .map(|(name, value)| (name.into_owned(), value.into_owned()))
         .collect::<Vec<_>>();
     pairs.push(("timestamp".to_owned(), timestamp.to_string()));
+    if let Some((key, value)) = hash_type.query_param()
+        && !pairs.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        pairs.push((key.to_owned(), value.to_owned()));
+    }
 
     let mut canonical_pairs = pairs.clone();
     canonical_pairs.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
@@ -944,10 +1077,10 @@ pub(crate) fn sign_url(mut url: Url, bearer_token: &str, timestamp: i64) -> Url 
         "GET{}?{}{}Bearer {}",
         url.path(),
         canonical_query,
-        SIGNING_SALT,
+        signing_salt,
         bearer_token
     );
-    let sign = format!("{:x}", Md5::digest(sign_text.as_bytes()));
+    let sign = hash_type.digest_hex(&sign_text);
 
     url.query_pairs_mut()
         .clear()
@@ -1461,5 +1594,125 @@ mod tests {
         assert_eq!(details.rapid_acceleration, None);
         assert_eq!(details.rapid_deceleration, None);
         assert_eq!(details.rapid_swerve, None);
+    }
+
+    #[test]
+    fn switch_cars_parses_onvo_poseidon_flat_array_response() {
+        let cars = switch_cars_from_payload(serde_json::json!({
+            "result_code": "success",
+            "server_time": 1_700_000_000_i64,
+            "data": [
+                {
+                    "vehicle_id": "onvo-veh-1",
+                    "model_type": "L90",
+                    "model_type_year": "G1.1",
+                    "color": "moon_silver",
+                    "display_name": "我的L90",
+                    "auth_display_name": "我的L90",
+                    "resource": "https://cdn-hydrus.nio.com/example/l90.png"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(cars.len(), 1);
+        let car = select_car(&cars, "onvo-veh-1").unwrap();
+        assert_eq!(car.model_type.as_deref(), Some("L90"));
+        assert_eq!(car.display_name.as_deref(), Some("我的L90"));
+        assert_eq!(
+            car.image.as_deref(),
+            Some("https://cdn-hydrus.nio.com/example/l90.png")
+        );
+        assert_eq!(
+            car.profile
+                .as_ref()
+                .and_then(|profile| profile.vehicle_id.as_deref()),
+            Some("onvo-veh-1")
+        );
+        assert_eq!(
+            car.profile
+                .as_ref()
+                .and_then(|profile| profile.color.as_deref()),
+            Some("moon_silver")
+        );
+    }
+
+    #[test]
+    fn parses_onvo_l90_status_snapshot_and_charging_sample() {
+        let payload = serde_json::json!({
+            "result_code": "success",
+            "data": {
+                "vehicle_id": "onvo-veh-1",
+                "position_status": {
+                    "latitude": 31.2304,
+                    "longitude": 121.4737,
+                    "sample_time": 1_700_000_000_000_i64
+                },
+                "soc_status": {
+                    "soc": 86.5,
+                    "remaining_range": 475.0,
+                    "remaining_actual_range": 254.0,
+                    "charge_state": 0,
+                    "charging_current": 0.0,
+                    "charging_power": 0.0,
+                    "charging_voltage": 0.0,
+                    "sample_time": 1_700_000_001_000_i64
+                },
+                "exterior_status": {"mileage": 20528},
+                "hvac_status": {"temperature": 2.8, "outside_temperature": -13.4},
+                "door_status": {"vehicle_lock_status": 1},
+                "special_status": {"repaired": 0, "upgrade_preparing": 0}
+            }
+        });
+        let snapshot = snapshot_from_status(&payload).unwrap();
+        assert_eq!(snapshot.vehicle_id, "onvo-veh-1");
+        assert_eq!(snapshot.soc, Some(86.5));
+        assert_eq!(snapshot.remaining_range, Some(475.0));
+        assert_eq!(snapshot.remaining_actual_range, Some(254.0));
+        assert_eq!(snapshot.mileage, Some(20528.0));
+        assert_eq!(snapshot.inside_temperature, Some(2.8));
+        assert_eq!(snapshot.outside_temperature, Some(-13.4));
+
+        let charging = charging_sample_from_status(&payload).unwrap();
+        assert_eq!(charging.vehicle_id, "onvo-veh-1");
+        assert_eq!(charging.charge_state, 0);
+        assert_eq!(charging.soc, Some(86.5));
+
+        assert_eq!(vehicle_locked(&payload), Some(true));
+        assert_eq!(charging_state(&payload), Some(false));
+        assert_eq!(swapping_state(&payload), None);
+    }
+
+    #[test]
+    fn signing_adds_hash_type_sha256_for_onvo_brand() {
+        let mut base_url = Url::parse("https://icar.nio.com/example").unwrap();
+        base_url
+            .query_pairs_mut()
+            .append_pair("field", "special")
+            .append_pair("field", "connection")
+            .append_pair("region", "cn");
+
+        let nio_signed = sign_url_for_brand(
+            base_url.clone(),
+            "test-token",
+            1_700_000_000,
+            &BrandProfile::nio(),
+        );
+        assert!(!nio_signed.query_pairs().any(|(k, _)| k == "hash_type"));
+        let nio_sign = nio_signed
+            .query_pairs()
+            .find(|(k, _)| k == "sign")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(nio_sign, "3e94fd040a5542f97f713fdba331960c");
+
+        let onvo = BrandProfile::onvo_base("test-salt");
+        let onvo_signed = sign_url_for_brand(base_url, "test-token", 1_700_000_000, &onvo);
+        let pairs: std::collections::HashMap<_, _> =
+            onvo_signed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("hash_type").map(String::as_str), Some("sha256"));
+        let onvo_sign = pairs.get("sign").unwrap();
+        assert_eq!(onvo_sign.len(), 64);
+        assert!(onvo_sign.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

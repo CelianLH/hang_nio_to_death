@@ -3,11 +3,11 @@ use std::collections::HashMap;
 use aes::Aes128;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
-use chrono::{DateTime, NaiveDate, Utc};
-use md5::{Digest, Md5};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use reqwest::{
     Client,
-    header::{HeaderMap, HeaderName, HeaderValue},
+    header::{AGE, CACHE_CONTROL, DATE, HeaderMap, HeaderName, HeaderValue},
+    redirect::Policy,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,7 +15,8 @@ use thiserror::Error;
 use url::Url;
 
 use crate::{
-    config::StationConfig,
+    brand::BrandProfile,
+    config::{SharedBearerToken, StationConfig},
     models::{
         BatteryObservation, StationBatteryReadiness, StationFeeItem, StationFeePeriod,
         StationLiveQueue, StationQueueStatus, StationSnapshot, StationStatusTag,
@@ -24,23 +25,33 @@ use crate::{
 
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
-const SUPPORTED_HOST: &str = "app.nio.com";
-const SUPPORTED_PATH_PREFIX: &str = "/nio/app/bff/map/resources/v1/swap/";
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
-// Protocol constants used by the upstream encrypted response, not account credentials.
-const RESPONSE_KEY: &[u8; 16] = b"kc1$[41_fpqxeg70";
-const RESPONSE_IV: &[u8; 16] = b"g3QNdti5qCEoFVCj";
-
 #[derive(Clone)]
 pub struct NioStationProvider {
     client: Client,
+    order_client: Client,
     config: StationConfig,
+    bearer_token: Option<SharedBearerToken>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StationCoordinates {
     pub latitude: f64,
     pub longitude: f64,
+}
+
+pub(crate) const SWAP_STATION_FRESH_SECONDS: i64 = 90;
+
+pub(crate) struct OrderStationObservation {
+    pub coordinates: StationCoordinates,
+    observed_at: DateTime<Utc>,
+}
+
+impl OrderStationObservation {
+    pub(crate) fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        let age = now - self.observed_at;
+        age >= chrono::Duration::zero()
+            && age < chrono::Duration::seconds(SWAP_STATION_FRESH_SECONDS)
+    }
 }
 
 pub struct StationLiveDetails {
@@ -70,6 +81,8 @@ pub enum ProviderError {
     InvalidHeader { name: String, message: String },
     #[error("station request failed: {0}")]
     Request(#[source] reqwest::Error),
+    #[error("station order preflight rejected: {0}")]
+    OrderPreflight(&'static str),
     #[error("station returned HTTP {0}")]
     HttpStatus(reqwest::StatusCode),
     #[error("station response envelope is invalid: {0}")]
@@ -82,7 +95,9 @@ pub enum ProviderError {
 
 #[derive(Deserialize)]
 struct EncryptedEnvelope {
-    data: String,
+    data: Value,
+    #[serde(default)]
+    encrypt_type: Option<u64>,
 }
 
 impl From<reqwest::Error> for ProviderError {
@@ -111,12 +126,28 @@ impl NioStationProvider {
             )?;
             default_headers.insert(header_name, header_value);
         }
+        let order_client = Client::builder()
+            .default_headers(default_headers.clone())
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(Policy::none())
+            .user_agent("nio-swap-history-backend/0.1")
+            .build()?;
         let client = Client::builder()
             .default_headers(default_headers)
             .timeout(std::time::Duration::from_secs(20))
             .user_agent("nio-swap-history-backend/0.1")
             .build()?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            order_client,
+            config,
+            bearer_token: None,
+        })
+    }
+
+    pub fn with_bearer_token(mut self, bearer_token: SharedBearerToken) -> Self {
+        self.bearer_token = Some(bearer_token);
+        self
     }
 
     pub fn station_key(&self) -> &str {
@@ -131,14 +162,27 @@ impl NioStationProvider {
     /// credential template. No response is cached; each fetch still signs a
     /// fresh request and obtains current inventory and fees.
     pub fn retarget(&self, key: String, name: String, url: String) -> Self {
+        self.retarget_with_token(key, name, url, None)
+    }
+
+    pub fn retarget_with_token(
+        &self,
+        key: String,
+        name: String,
+        url: String,
+        bearer_token: Option<SharedBearerToken>,
+    ) -> Self {
         Self {
             client: self.client.clone(),
+            order_client: self.order_client.clone(),
             config: StationConfig {
                 key,
                 name,
                 url,
                 headers: self.config.headers.clone(),
+                brand: self.config.brand.clone(),
             },
+            bearer_token: bearer_token.or_else(|| self.bearer_token.clone()),
         }
     }
 
@@ -162,9 +206,47 @@ impl NioStationProvider {
         Ok(parse_live_details(&payload, Utc::now()))
     }
 
-    pub async fn fetch_coordinates(&self) -> Result<StationCoordinates, ProviderError> {
-        let payload = self.fetch_payload().await?;
-        parse_coordinates(&payload)
+    // Read the exact station directly before an authorized order. Do not follow
+    // redirects, use saved snapshots, or infer a station from its name/location.
+    pub(crate) async fn fetch_order_station(
+        &self,
+        station_id: &str,
+    ) -> Result<OrderStationObservation, ProviderError> {
+        let (url, live_token) = self.effective_request_parts(Utc::now().timestamp())?;
+        if self.config.key != station_id
+            || url.scheme() != "https"
+            || !url
+                .path_segments()
+                .is_some_and(|mut path| path.next_back() == Some(station_id))
+        {
+            return Err(ProviderError::OrderPreflight("station URL does not match"));
+        }
+        let mut request = self
+            .order_client
+            .get(url)
+            .header(CACHE_CONTROL, "no-cache, no-store");
+        if let Some(token) = live_token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(ProviderError::HttpStatus(response.status()));
+        }
+        let observed_at = order_observation_time(response.headers(), Utc::now())?;
+        let envelope = response
+            .json::<EncryptedEnvelope>()
+            .await
+            .map_err(|error| ProviderError::InvalidEnvelope(error.to_string()))?;
+        let payload = decode_envelope(envelope, &self.config.brand)?;
+        let coordinates = validate_order_station_payload(&payload, station_id)?;
+        let observation = OrderStationObservation {
+            coordinates,
+            observed_at,
+        };
+        if !observation.is_fresh(Utc::now()) {
+            return Err(ProviderError::OrderPreflight("station observation expired"));
+        }
+        Ok(observation)
     }
 
     /// One station fetch that yields both the geographic anchor and the short
@@ -184,13 +266,49 @@ impl NioStationProvider {
         Ok(parse_queue_status(&payload, target_battery_cap_level))
     }
 
+    fn effective_request_parts(
+        &self,
+        timestamp: i64,
+    ) -> Result<(Url, Option<String>), ProviderError> {
+        let live_token = self
+            .bearer_token
+            .as_ref()
+            .map(SharedBearerToken::current)
+            .filter(|token| !token.is_empty());
+        if let Some(token) = live_token {
+            let mut effective_headers: HashMap<String, String> = self
+                .config
+                .headers
+                .iter()
+                .filter(|(name, _)| !name.eq_ignore_ascii_case("authorization"))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            effective_headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+            let url = signed_url_if_supported_for_brand(
+                &self.config.url,
+                &effective_headers,
+                timestamp,
+                &self.config.brand,
+            )?;
+            Ok((url, Some(token)))
+        } else {
+            let url = signed_url_if_supported_for_brand(
+                &self.config.url,
+                &self.config.headers,
+                timestamp,
+                &self.config.brand,
+            )?;
+            Ok((url, None))
+        }
+    }
+
     async fn fetch_payload(&self) -> Result<Value, ProviderError> {
-        let url = signed_url_if_supported(
-            &self.config.url,
-            &self.config.headers,
-            Utc::now().timestamp(),
-        )?;
-        let response = self.client.get(url).send().await?;
+        let (url, live_token) = self.effective_request_parts(Utc::now().timestamp())?;
+        let mut request = self.client.get(url);
+        if let Some(token) = live_token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(ProviderError::HttpStatus(status));
@@ -199,12 +317,102 @@ impl NioStationProvider {
             .json::<EncryptedEnvelope>()
             .await
             .map_err(|error| ProviderError::InvalidEnvelope(error.to_string()))?;
-        let decrypted = decrypt_payload(&envelope.data)?;
-        let payload: Value = serde_json::from_slice(&decrypted)
-            .map_err(|error| ProviderError::InvalidPayload(error.to_string()))?;
-
-        Ok(payload)
+        decode_envelope(envelope, &self.config.brand)
     }
+}
+
+fn decode_envelope(
+    envelope: EncryptedEnvelope,
+    brand: &BrandProfile,
+) -> Result<Value, ProviderError> {
+    match envelope.encrypt_type {
+        Some(0) => {
+            if envelope.data.is_object() {
+                Ok(envelope.data)
+            } else {
+                Err(ProviderError::InvalidEnvelope(
+                    "expected JSON object station payload".to_owned(),
+                ))
+            }
+        }
+        None if envelope.data.is_object() => Ok(envelope.data),
+        None | Some(1) => {
+            let encoded = envelope.data.as_str().ok_or_else(|| {
+                ProviderError::InvalidEnvelope(
+                    "expected encrypted station payload string".to_owned(),
+                )
+            })?;
+            let decrypted =
+                decrypt_payload_with(encoded, &brand.response_aes_key, &brand.response_aes_iv)?;
+            serde_json::from_slice(&decrypted)
+                .map_err(|error| ProviderError::InvalidPayload(error.to_string()))
+        }
+        Some(other) => Err(ProviderError::InvalidEnvelope(format!(
+            "unsupported encrypt_type {other}"
+        ))),
+    }
+}
+
+fn order_observation_time(
+    headers: &HeaderMap,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, ProviderError> {
+    let invalid = || ProviderError::OrderPreflight("station timestamp unavailable or expired");
+    let sent_at = headers
+        .get(DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| NaiveDateTime::parse_from_str(v, "%a, %d %b %Y %H:%M:%S GMT").ok())
+        .map(|date| date.and_utc())
+        .ok_or_else(invalid)?;
+    let age_header = match headers.get(AGE) {
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(invalid)?,
+        None => 0,
+    };
+    let age = now - sent_at;
+    if age < chrono::Duration::seconds(-5)
+        || age >= chrono::Duration::seconds(SWAP_STATION_FRESH_SECONDS)
+        || age_header >= SWAP_STATION_FRESH_SECONDS as u64
+    {
+        return Err(invalid());
+    }
+    Ok(now - age.max(chrono::Duration::seconds(age_header as i64)))
+}
+
+fn validate_order_station_payload(
+    payload: &Value,
+    station_id: &str,
+) -> Result<StationCoordinates, ProviderError> {
+    // Some detail payloads omit identity; those are tied to the authenticated,
+    // exact station-specific URL. Reject any explicit conflicting station ID.
+    for source in [payload, &payload["data"]] {
+        for field in ["station_id", "resource_id", "id"] {
+            if let Some(id) = source[field].as_str()
+                && id.starts_with("PS-NIO-")
+                && id != station_id
+            {
+                return Err(ProviderError::OrderPreflight(
+                    "station response does not match",
+                ));
+            }
+        }
+    }
+    let negative = payload["rich_tags"].as_array().is_some_and(|tags| {
+        tags.iter().any(|tag| {
+            tag["type"]
+                .as_str()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("negative"))
+        })
+    });
+    if payload["is_scannable"].as_bool() != Some(true) || negative {
+        return Err(ProviderError::OrderPreflight(
+            "station is unavailable or status is unknown",
+        ));
+    }
+    parse_coordinates(payload)
 }
 
 fn parse_queue_status(
@@ -373,18 +581,28 @@ fn parse_live_details(payload: &Value, captured_at: DateTime<Utc>) -> StationLiv
     }
 }
 
+#[cfg(test)]
 fn signed_url_if_supported(
     raw_url: &str,
     headers: &HashMap<String, String>,
     timestamp: i64,
+) -> Result<Url, ProviderError> {
+    signed_url_if_supported_for_brand(raw_url, headers, timestamp, &BrandProfile::nio())
+}
+
+fn signed_url_if_supported_for_brand(
+    raw_url: &str,
+    headers: &HashMap<String, String>,
+    timestamp: i64,
+    brand: &BrandProfile,
 ) -> Result<Url, ProviderError> {
     let mut url =
         Url::parse(raw_url).map_err(|error| ProviderError::InvalidUrl(error.to_string()))?;
     if url.scheme() != "https" {
         return Err(ProviderError::InsecureUrl);
     }
-    if url.host_str().map(str::to_ascii_lowercase).as_deref() != Some(SUPPORTED_HOST)
-        || !url.path().starts_with(SUPPORTED_PATH_PREFIX)
+    if url.host_str().map(str::to_ascii_lowercase) != brand.app_host()
+        || !url.path().starts_with(&brand.station_path_prefix)
     {
         return Ok(url);
     }
@@ -416,6 +634,14 @@ fn signed_url_if_supported(
         .collect();
     let next_index = pairs.len();
     pairs.push((next_index, "timestamp".to_owned(), timestamp.to_string()));
+    if let Some((key, value)) = brand.sign_hash_type.query_param()
+        && !pairs
+            .iter()
+            .any(|(_, name, _)| name.eq_ignore_ascii_case(key))
+    {
+        let next_index = pairs.len();
+        pairs.push((next_index, key.to_owned(), value.to_owned()));
+    }
 
     let mut canonical_pairs = pairs.clone();
     canonical_pairs.sort_by(|left, right| {
@@ -433,10 +659,10 @@ fn signed_url_if_supported(
         "GET{}?{}{}{}",
         url.path(),
         canonical_query,
-        SIGNING_SALT,
+        brand.signing_salt,
         normalized_authorization
     );
-    let sign = format!("{:x}", Md5::digest(sign_text.as_bytes()));
+    let sign = brand.sign_hash_type.digest_hex(&sign_text);
 
     url.query_pairs_mut()
         .clear()
@@ -445,11 +671,24 @@ fn signed_url_if_supported(
     Ok(url)
 }
 
+#[cfg(test)]
 pub(crate) fn decrypt_payload(ciphertext_base64: &str) -> Result<Vec<u8>, ProviderError> {
+    decrypt_payload_with(
+        ciphertext_base64,
+        &crate::brand::NIO_RESPONSE_AES_KEY,
+        &crate::brand::NIO_RESPONSE_AES_IV,
+    )
+}
+
+pub(crate) fn decrypt_payload_with(
+    ciphertext_base64: &str,
+    key: &[u8; 16],
+    iv: &[u8; 16],
+) -> Result<Vec<u8>, ProviderError> {
     let ciphertext = BASE64
         .decode(ciphertext_base64)
         .map_err(|_| ProviderError::Decryption)?;
-    Aes128CbcDec::new(RESPONSE_KEY.into(), RESPONSE_IV.into())
+    Aes128CbcDec::new(key.into(), iv.into())
         .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
         .map_err(|_| ProviderError::Decryption)
 }
@@ -574,6 +813,9 @@ fn capacity_from(battery_id: &str, description: Option<&str>) -> Option<f64> {
     if description.contains("100") {
         return Some(100.0);
     }
+    if description.contains("70") && description.contains("75") && battery_id.trim().is_empty() {
+        return None;
+    }
     if description.contains("75") {
         return Some(if battery_id.starts_with("P007") {
             70.0
@@ -583,6 +825,12 @@ fn capacity_from(battery_id: &str, description: Option<&str>) -> Option<f64> {
     }
     if description.contains("70") {
         return Some(70.0);
+    }
+    if description.contains("85") {
+        return Some(85.0);
+    }
+    if description.contains("60") {
+        return Some(60.0);
     }
     None
 }
@@ -595,6 +843,7 @@ fn capacity_from_value(value: &Value, battery_id: &str, description: Option<&str
     }
     capacity_from_series(&value["battery_cap_series"])
         .or_else(|| capacity_from(battery_id, description))
+        .or_else(|| capacity_from_cap_level(&value["battery_cap_level"]))
 }
 
 fn capacity_from_series(value: &Value) -> Option<f64> {
@@ -604,6 +853,18 @@ fn capacity_from_series(value: &Value) -> Option<f64> {
         2 => Some(100.0),
         // Observed on packs whose description reads "(102kWh)"; it is also
         // the target_battery_cap_level the app sends for that pack.
+        8 => Some(102.0),
+        _ => None,
+    }
+}
+
+fn capacity_from_cap_level(value: &Value) -> Option<f64> {
+    match i64_value(value)? {
+        // Observed on 4th-gen shared swap stations:
+        // level 5 = "(60kWh)" ("乐道标准续航级"),
+        // level 6 = "(85kWh)" ("乐道长续航级").
+        5 => Some(60.0),
+        6 => Some(85.0),
         8 => Some(102.0),
         _ => None,
     }
@@ -695,10 +956,113 @@ mod tests {
     #[test]
     fn decrypts_protocol_envelope_data() {
         let plaintext = br#"{"battery":{"battery_list":[]}}"#;
-        let ciphertext = Aes128CbcEnc::new(RESPONSE_KEY.into(), RESPONSE_IV.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let ciphertext = Aes128CbcEnc::new(
+            (&crate::brand::NIO_RESPONSE_AES_KEY).into(),
+            (&crate::brand::NIO_RESPONSE_AES_IV).into(),
+        )
+        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
         let encoded = TEST_BASE64.encode(ciphertext);
         assert_eq!(decrypt_payload(&encoded).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn signs_onvo_station_urls_and_accepts_plaintext_envelopes() {
+        let onvo = BrandProfile::onvo_base("onvo-salt");
+        let headers = HashMap::from([("Authorization".to_owned(), "Bearer token".to_owned())]);
+        let url = signed_url_if_supported_for_brand(
+            "https://app-alps.nio.com/alps/app/bff/map/resources/v1/swap/PS-NIO-test?a=1",
+            &headers,
+            1_700_000_000,
+            &onvo,
+        )
+        .unwrap();
+        assert!(url.query_pairs().any(|(k, _)| k == "sign"));
+        let pairs: HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("hash_type").map(String::as_str), Some("sha256"));
+        assert_eq!(pairs.get("sign").map(String::len), Some(64));
+
+        let decoded = decode_envelope(
+            EncryptedEnvelope {
+                data: serde_json::json!({"battery": {"battery_list": []}}),
+                encrypt_type: Some(0),
+            },
+            &onvo,
+        )
+        .unwrap();
+        assert!(decoded["battery"]["battery_list"].is_array());
+    }
+
+    #[test]
+    fn decrypts_onvo_protocol_envelope_by_default() {
+        let plaintext = br#"{"name":"onvo-station","battery":{"battery_list":[]}}"#;
+        let ciphertext = Aes128CbcEnc::new(
+            (&crate::brand::ONVO_RESPONSE_AES_KEY).into(),
+            (&crate::brand::ONVO_RESPONSE_AES_IV).into(),
+        )
+        .encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+        let encoded = TEST_BASE64.encode(ciphertext);
+        let onvo = BrandProfile::onvo_base("onvo-salt");
+        let decoded = decode_envelope(
+            EncryptedEnvelope {
+                data: Value::String(encoded),
+                encrypt_type: Some(1),
+            },
+            &onvo,
+        )
+        .unwrap();
+        assert_eq!(decoded["name"], "onvo-station");
+    }
+
+    #[test]
+    fn retarget_with_shared_bearer_token_tracks_live_token_rotation() {
+        let base = NioStationProvider::new(StationConfig {
+            key: "template".to_owned(),
+            name: "Template".to_owned(),
+            url: "https://app-alps.nio.com/alps/app/bff/map/resources/v1/swap/{station_id}?a=1"
+                .to_owned(),
+            headers: HashMap::new(),
+            brand: BrandProfile::onvo_base("onvo-salt"),
+        })
+        .unwrap();
+        let shared = SharedBearerToken::new("tok-1");
+        let provider = base.retarget_with_token(
+            "PS-NIO-test".to_owned(),
+            "Test".to_owned(),
+            "https://app-alps.nio.com/alps/app/bff/map/resources/v1/swap/PS-NIO-test?a=1"
+                .to_owned(),
+            Some(shared.clone()),
+        );
+
+        let (url_1, token_1) = provider.effective_request_parts(1_700_000_000).unwrap();
+        assert_eq!(token_1.as_deref(), Some("tok-1"));
+        let sign_1 = url_1
+            .query_pairs()
+            .find(|(k, _)| k == "sign")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+
+        shared.replace("tok-2");
+        let (url_2, token_2) = provider.effective_request_parts(1_700_000_000).unwrap();
+        assert_eq!(token_2.as_deref(), Some("tok-2"));
+        let sign_2 = url_2
+            .query_pairs()
+            .find(|(k, _)| k == "sign")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        assert_ne!(sign_1, sign_2);
+
+        let expected = signed_url_if_supported_for_brand(
+            "https://app-alps.nio.com/alps/app/bff/map/resources/v1/swap/PS-NIO-test?a=1",
+            &HashMap::from([("Authorization".to_owned(), "Bearer tok-2".to_owned())]),
+            1_700_000_000,
+            &BrandProfile::onvo_base("onvo-salt"),
+        )
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "sign")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+        assert_eq!(sign_2, expected);
     }
 
     #[test]
@@ -716,6 +1080,102 @@ mod tests {
         assert!(parse_coordinates(&serde_json::json!({})).is_err());
         assert!(parse_coordinates(&serde_json::json!({"location":"181,39"})).is_err());
         assert!(parse_coordinates(&serde_json::json!({"location":"117,91"})).is_err());
+    }
+
+    #[test]
+    fn order_station_rejects_closed_unknown_and_mismatched_responses() {
+        let id = "PS-NIO-target";
+        let good = serde_json::json!({"id": id, "location": "117,39", "is_scannable": true});
+        assert!(validate_order_station_payload(&good, id).is_ok());
+        let bound_to_request = serde_json::json!({"location": "117,39", "is_scannable": true});
+        assert!(validate_order_station_payload(&bound_to_request, id).is_ok());
+        for change in [
+            serde_json::json!({"id":"PS-NIO-other"}),
+            serde_json::json!({"data":{"resource_id":"PS-NIO-other"}}),
+            serde_json::json!({"is_scannable":false}),
+            serde_json::json!({"is_scannable":null}),
+            serde_json::json!({"rich_tags":[{"type":" negative ","text":""}]}),
+            serde_json::json!({"location":"181,39"}),
+        ] {
+            let mut candidate = good.clone();
+            candidate
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(
+                validate_order_station_payload(&candidate, id).is_err(),
+                "{change}"
+            );
+        }
+    }
+
+    #[test]
+    fn order_station_requires_strictly_fresh_http_timestamp() {
+        let now = DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let mut headers = HeaderMap::new();
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(DATE, HeaderValue::from_static("invalid"));
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(
+            DATE,
+            HeaderValue::from_static("Mon, 14 Dec 2026 12:00:06 GMT"),
+        );
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(
+            DATE,
+            HeaderValue::from_static("Mon, 14 Dec 2026 11:58:30 GMT"),
+        );
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(
+            DATE,
+            HeaderValue::from_static("Mon, 14 Dec 2026 11:59:50 GMT"),
+        );
+        headers.insert(AGE, HeaderValue::from_static("90"));
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(AGE, HeaderValue::from_static("not-a-number"));
+        assert!(order_observation_time(&headers, now).is_err());
+        headers.insert(AGE, HeaderValue::from_static("20"));
+        let observed_at = order_observation_time(&headers, now).unwrap();
+        assert_eq!((now - observed_at).num_seconds(), 20);
+        let observation = OrderStationObservation {
+            coordinates: StationCoordinates {
+                latitude: 39.0,
+                longitude: 117.0,
+            },
+            observed_at,
+        };
+        assert!(observation.is_fresh(now + chrono::Duration::seconds(69)));
+        assert!(!observation.is_fresh(now + chrono::Duration::seconds(70)));
+    }
+
+    #[test]
+    fn mixed_70_75_capacity_is_unknown_without_an_identifier() {
+        assert_eq!(
+            capacity_from_value(
+                &serde_json::json!({"battery_cap_level":1}),
+                "",
+                Some("(70/75kWh)")
+            ),
+            None
+        );
+        assert_eq!(
+            capacity_from_value(
+                &serde_json::json!({"battery_cap_series":3}),
+                "",
+                Some("(70/75kWh)")
+            ),
+            Some(75.0)
+        );
+        assert_eq!(
+            capacity_from_value(
+                &serde_json::json!({"battery_cap_level":5}),
+                "",
+                Some("(60kWh)")
+            ),
+            Some(60.0)
+        );
     }
 
     #[test]
@@ -754,8 +1214,8 @@ mod tests {
         let raw = std::fs::read(path).expect("read station response fixture");
         let envelope: EncryptedEnvelope =
             serde_json::from_slice(&raw).expect("parse station response envelope");
-        let decrypted = decrypt_payload(&envelope.data).expect("decrypt station response");
-        let payload: Value = serde_json::from_slice(&decrypted).expect("parse decrypted JSON");
+        let payload =
+            decode_envelope(envelope, &BrandProfile::nio()).expect("decode station response");
         let details = parse_live_details(&payload, Utc::now());
         assert!(
             !details.battery_readiness.is_empty(),
@@ -948,5 +1408,54 @@ mod tests {
             assert_eq!(battery.capacity_kwh, Some(capacity));
             assert_eq!(battery.battery_id, None);
         }
+    }
+
+    #[test]
+    fn recognises_onvo_60_and_85_kwh_packs_from_shared_station_payload() {
+        assert_eq!(capacity_from("", Some("(60kWh)")), Some(60.0));
+        assert_eq!(capacity_from("", Some("(85kWh)")), Some(85.0));
+        assert_eq!(
+            capacity_from_value(&serde_json::json!({"battery_cap_level": 5}), "", None),
+            Some(60.0)
+        );
+        assert_eq!(
+            capacity_from_value(&serde_json::json!({"battery_cap_level": 6}), "", None),
+            Some(85.0)
+        );
+
+        let payload = serde_json::json!({
+            "battery": {"battery_cap_level_sort_list": [
+                {
+                    "battery_cap_level": 1,
+                    "battery_list": [
+                        {"battery_cap_level": 1, "lower_case_desc": "(70/75kWh)", "progress": 100.0, "battery_occupied": false}
+                    ]
+                },
+                {
+                    "battery_tab_name": "其他 (2)",
+                    "battery_list": [
+                        {"battery_cap_level": 5, "lower_case_desc": "(60kWh)", "battery_cap_series_desc": "乐道标准续航级", "progress": 100.0, "battery_occupied": false},
+                        {"battery_cap_level": 6, "lower_case_desc": "(85kWh)", "battery_cap_series_desc": "乐道长续航级", "progress": 100.0, "battery_occupied": false}
+                    ]
+                }
+            ]}
+        });
+        let at = DateTime::parse_from_rfc3339("2026-12-09T06:40:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let details = parse_live_details(&payload, at);
+        assert_eq!(details.battery_readiness.len(), 3);
+        let capacities: Vec<Option<f64>> = details
+            .battery_readiness
+            .iter()
+            .map(|battery| battery.capacity_kwh)
+            .collect();
+        assert_eq!(capacities, vec![None, Some(60.0), Some(85.0)]);
+        assert!(
+            details
+                .battery_readiness
+                .iter()
+                .all(|battery| battery.battery_id.is_none())
+        );
     }
 }

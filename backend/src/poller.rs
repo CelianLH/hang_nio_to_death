@@ -480,6 +480,7 @@ mod station_match_tests {
             name: "苏州中心蔚来换电站".to_owned(),
             url: "https://example.com/station".to_owned(),
             headers: HashMap::new(),
+            brand: crate::brand::BrandProfile::nio(),
         })
         .unwrap();
         let poller = Poller::new(Some(provider), store);

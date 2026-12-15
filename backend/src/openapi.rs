@@ -160,7 +160,7 @@ pub fn document() -> Value {
     let mut create_swap_order = operation(
         "createSwapOrder",
         "一键创建换电订单",
-        "有真实订单副作用。客户端只提交换电站 ID 和精确确认文字；后端先通过加密站点详情接口解析 location（经度,纬度），再顺序执行一次 /swap/scan 和一次 /swap。请求字段与国内 6.9.6 客户端对齐（scan 仅传 spot_id/vehicle_id，create 传 action/service_type/scene，model_type_year 固定为 G1.2）。车辆、车型和目标电池档位全部来自服务端配置，任何一步失败都不会自动重试。",
+        "有真实订单副作用。客户端只提交换电站 ID 和精确确认文字；后端在下单锁内重新核对同一站点的实时状态、采集时间和坐标，再顺序执行一次 /swap/scan 和一次 /swap。状态未知或过期时不发创建请求。车辆、车型和目标电池档位全部来自服务端配置，任何一步失败都不会自动重试。",
         "换电与订单",
         "CreateSwapOrderOutcome",
         true,
@@ -185,7 +185,7 @@ pub fn document() -> Value {
     error(
         &mut create_swap_order,
         "409",
-        "swap_order_rejected：scan 或真实下单被上游业务拒绝；不得自动重试。",
+        "swap_station_not_verified：站点、可换状态或新鲜度未核实，未发创建请求；swap_order_rejected：上游业务拒绝；不得自动重试。",
     );
     error(
         &mut create_swap_order,
@@ -245,7 +245,7 @@ pub fn document() -> Value {
     let mut stations = operation(
         "listStations",
         "站点目录与搜索",
-        "读取由订单同步发现的站点目录；不是全量蔚来地图站点搜索。",
+        "无关键词时读取站点目录，有关键词时并行搜索蔚来与缓存，按站点 ID 合并。",
         "站点",
         "SwapStationPage",
         true,
@@ -260,11 +260,15 @@ pub fn document() -> Value {
         )
     ]);
     query_errors(&mut stations);
+    upstream_errors(
+        &mut stations,
+        "vehicle_not_configured：未配置 NIO 会话且本地无匹配结果。",
+    );
     add("/api/v1/stations", "get", stations);
     let mut remote_station_search = operation(
         "searchSwapStations",
-        "本地优先按名称搜索换电站",
-        "先在本地 swap_stations 目录按名称搜索；有结果时直接返回。没有结果时请求蔚来远端地图，仅保留 recharge 分类中 sub_type=PowerSwap 且 ID 为 PS-NIO-* 的项目，并把名称、ID、地址和经纬度幂等写回本地目录。",
+        "按名称搜索蔚来换电站",
+        "每次查询蔚来远端地图，按站点 ID 合并本地目录，仅保留 recharge 分类中 sub_type=PowerSwap 且 ID 为 PS-NIO-* 的项目，并把名称、ID、地址和经纬度幂等写回本地目录。",
         "站点",
         "SwapStationSearchResult",
         true,
@@ -287,7 +291,7 @@ pub fn document() -> Value {
     let mut nearby = operation(
         "nearbySwapStations",
         "附近换电站地图结果",
-        "使用 NIO CN 只读地图接口按给定坐标查询当前视窗中的换电站图钉。结果不是半径内完整站点列表，不返回输入坐标。",
+        "按视窗中心和缩放查询换电站。提供车辆坐标时按距车直线距离排序。上游失败时可按视野跨度返回缓存，结果不保证完整。",
         "站点",
         "NearbyStationResult",
         true,
@@ -2206,8 +2210,14 @@ fn schemas() -> Value {
     add(
         "NearbyStationsRequest",
         object(
-            "地图查询中心坐标。",
+            "地图查询中心坐标。车辆坐标、视野跨度分别成对传入。",
             &[
+                ("vehicle_latitude", number("车辆纬度")),
+                ("vehicle_longitude", number("车辆经度")),
+                ("zoom_level", integer("地图缩放级别 4 至 19")),
+                ("screen_ratio", number("地图高宽比")),
+                ("latitude_delta", number("地图纬度跨度")),
+                ("longitude_delta", number("地图经度跨度")),
                 (
                     "latitude",
                     json!({"type":"number","minimum":-90,"maximum":90}),
@@ -2242,7 +2252,10 @@ fn schemas() -> Value {
         object(
             "NIO 地图视窗搜索结果，不保证半径内完整。",
             &[
-                ("source", text("数据源，固定 nio_cn_around_recall。")),
+                (
+                    "source",
+                    text("nio_cn_around_recall 为蔚来返回的图钉，local 为网络异常时的缓存。"),
+                ),
                 ("fetched_at", date_time("查询完成时间。")),
                 ("viewport_zoom_level", integer("请求的地图缩放等级。")),
                 ("viewport_screen_ratio", number("请求的屏幕比例。")),
@@ -2522,12 +2535,12 @@ fn schemas() -> Value {
     add(
         "SwapStationSearchResult",
         object(
-            "一次本地优先的名称搜索结果；远端兜底结果已过滤掉普通 POI、充电站、洗车和福利项目。",
+            "按站点 ID 合并的搜索结果。远端结果只保留换电站。",
             &[
                 ("query", text("去除首尾空白后的名称关键词。")),
                 (
                     "source",
-                    json!({"type":"string","enum":["local","remote"],"description":"本次结果来自本地目录还是远端兜底。"}),
+                    json!({"type":"string","enum":["local","remote","merged"],"description":"本次结果来自缓存、蔚来或两者合并。"}),
                 ),
                 (
                     "request_id",
@@ -3962,6 +3975,12 @@ fn page(item: &str, offset: bool) -> Value {
     ];
     if offset {
         fields.push(("offset", integer("分页偏移。")));
+    }
+    if item == "SwapStation" {
+        fields.push((
+            "source",
+            text("remote 为蔚来结果，merged 为合并结果，local 为目录或离线回退。"),
+        ));
     }
     object("分页集合。", &fields, None)
 }

@@ -22,20 +22,22 @@ use std::{
 };
 
 use chrono::Utc;
-use md5::{Digest as _, Md5};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{config::VehicleConfig, provider::decrypt_payload, route_estimate::valid_coordinate};
+use crate::{
+    brand::{BrandProfile, SignHashType},
+    config::VehicleConfig,
+    provider::decrypt_payload_with,
+    route_estimate::valid_coordinate,
+};
 
-const APP_ORIGIN: &str = "https://app.nio.com";
 const SWITCH_PATH: &str = "/app/api/pe/v1/route/send-vehicle/switch";
 const ROUTE_PLAN_PATH: &str = "/app/api/pe/v6/power/energymap-multi";
 const SEND_PATH: &str = "/app/api/pe/v1/route/send-vehicle";
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
 const CONFIRMATION_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING_CONFIRMATIONS: usize = 16;
 const MAX_POIS: usize = 20;
@@ -613,17 +615,19 @@ struct SendResponseData {
 
 impl NioSendRouteClient {
     pub fn new(profile: VehicleConfig) -> Result<Self, SendRouteError> {
-        Self::with_origin(profile, APP_ORIGIN)
+        let origin = profile.brand.app_origin.clone();
+        Self::with_origin(profile, origin)
     }
 
     pub(crate) fn with_origin(
         profile: VehicleConfig,
         origin: impl Into<String>,
     ) -> Result<Self, SendRouteError> {
+        let user_agent = profile.brand.app_user_agent(&profile.app_version);
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
-            .user_agent(format!("NextevCar/{}", profile.app_version))
+            .user_agent(user_agent)
             .build()
             .map_err(|error| SendRouteError::Request(error.without_url()))?;
         Ok(Self {
@@ -638,7 +642,14 @@ impl NioSendRouteClient {
         let mut query = common_query(&self.profile, Utc::now().timestamp());
         query.push(("vehicle_id".to_owned(), self.profile.vehicle_id.clone()));
         let bearer_token = self.profile.current_bearer_token();
-        let url = signed_get_url(&self.origin, SWITCH_PATH, &query, &bearer_token)?;
+        let url = signed_get_url(
+            &self.origin,
+            SWITCH_PATH,
+            &query,
+            &bearer_token,
+            &self.profile.brand.signing_salt,
+            self.profile.brand.sign_hash_type,
+        )?;
         let response = self
             .http
             .get(url)
@@ -651,7 +662,7 @@ impl NioSendRouteClient {
         let envelope = read_envelope(response).await?;
         let request_id = envelope.request_id.clone();
         let server_time = envelope.server_time;
-        let data_value = decode_data(&envelope)?;
+        let data_value = decode_data(&envelope, &self.profile.brand)?;
         let parsed: SwitchData = if data_value.is_null() {
             SwitchData {
                 expose_send_vehicle_button: None,
@@ -744,7 +755,15 @@ impl NioSendRouteClient {
         let body = serde_json::to_string(&plan_req).map_err(|_| SendRouteError::InvalidResponse)?;
         let query = common_query(&self.profile, Utc::now().timestamp());
         let bearer_token = self.profile.current_bearer_token();
-        let url = signed_post_url(&self.origin, ROUTE_PLAN_PATH, &query, &body, &bearer_token)?;
+        let url = signed_post_url(
+            &self.origin,
+            ROUTE_PLAN_PATH,
+            &query,
+            &body,
+            &bearer_token,
+            &self.profile.brand.signing_salt,
+            self.profile.brand.sign_hash_type,
+        )?;
         let response = self
             .http
             .post(url)
@@ -766,6 +785,7 @@ impl NioSendRouteClient {
             vehicle_ctx.position,
             envelope,
             include_charge_stops,
+            &self.profile.brand,
         )
     }
 
@@ -777,7 +797,15 @@ impl NioSendRouteClient {
         let body = serde_json::to_string(&upstream).map_err(|_| SendRouteError::InvalidResponse)?;
         let query = common_query(&self.profile, Utc::now().timestamp());
         let bearer_token = self.profile.current_bearer_token();
-        let url = signed_post_url(&self.origin, SEND_PATH, &query, &body, &bearer_token)?;
+        let url = signed_post_url(
+            &self.origin,
+            SEND_PATH,
+            &query,
+            &body,
+            &bearer_token,
+            &self.profile.brand.signing_salt,
+            self.profile.brand.sign_hash_type,
+        )?;
         let response = self
             .http
             .post(url)
@@ -846,7 +874,7 @@ impl NioSendRouteClient {
         let result_code = envelope.result_code.clone();
         let request_id = envelope.request_id.clone();
         let server_time = envelope.server_time;
-        let data_value = decode_data(&envelope)?;
+        let data_value = decode_data(&envelope, &self.profile.brand)?;
         let parsed: SendResponseData = if data_value.is_null() {
             SendResponseData {
                 popup_message: None,
@@ -1070,10 +1098,11 @@ fn parse_route_plan_envelope(
     vehicle_position: Option<(f64, f64)>,
     envelope: Envelope,
     include_charge_stops: bool,
+    brand: &BrandProfile,
 ) -> Result<ParsedRoutePlan, SendRouteError> {
     let request_id = envelope.request_id.clone();
     let server_time = envelope.server_time;
-    let data_value = decode_data(&envelope)?;
+    let data_value = decode_data(&envelope, brand)?;
     if data_value.is_null() {
         return Err(SendRouteError::RoutePlanEmpty(
             "上游未返回规划数据".to_owned(),
@@ -1682,21 +1711,31 @@ fn signed_get_url(
     path: &str,
     query: &[(String, String)],
     bearer_token: &str,
+    signing_salt: &str,
+    hash_type: SignHashType,
 ) -> Result<Url, SendRouteError> {
-    let mut canonical = query
+    let mut effective_query = query.to_vec();
+    if let Some((key, value)) = hash_type.query_param()
+        && !effective_query
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        effective_query.push((key.to_owned(), value.to_owned()));
+    }
+    let mut canonical = effective_query
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect::<Vec<_>>();
     canonical.sort();
     let material = format!(
-        "GET{path}?{}{SIGNING_SALT}Bearer {bearer_token}",
+        "GET{path}?{}{signing_salt}Bearer {bearer_token}",
         canonical.join("&")
     );
-    let signature = format!("{:x}", Md5::digest(material.as_bytes()));
+    let signature = hash_type.digest_hex(&material);
     let mut url = Url::parse(origin).map_err(|_| SendRouteError::InvalidUrl)?;
     url.set_path(path);
     url.query_pairs_mut()
-        .extend_pairs(query.iter().map(|(name, value)| (name, value)))
+        .extend_pairs(effective_query.iter().map(|(name, value)| (name, value)))
         .append_pair("sign", &signature);
     Ok(url)
 }
@@ -1707,8 +1746,18 @@ fn signed_post_url(
     query: &[(String, String)],
     body: &str,
     bearer_token: &str,
+    signing_salt: &str,
+    hash_type: SignHashType,
 ) -> Result<Url, SendRouteError> {
-    let mut canonical = query
+    let mut effective_query = query.to_vec();
+    if let Some((key, value)) = hash_type.query_param()
+        && !effective_query
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        effective_query.push((key.to_owned(), value.to_owned()));
+    }
+    let mut canonical = effective_query
         .iter()
         .map(|(name, value)| {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -1718,14 +1767,14 @@ fn signed_post_url(
     canonical.push(format!("jsonBody={body}"));
     canonical.sort();
     let material = format!(
-        "POST{path}?{}{SIGNING_SALT}Bearer {bearer_token}",
+        "POST{path}?{}{signing_salt}Bearer {bearer_token}",
         canonical.join("&")
     );
-    let signature = format!("{:x}", Md5::digest(material.as_bytes()));
+    let signature = hash_type.digest_hex(&material);
     let mut url = Url::parse(origin).map_err(|_| SendRouteError::InvalidUrl)?;
     url.set_path(path);
     url.query_pairs_mut()
-        .extend_pairs(query.iter().map(|(name, value)| (name, value)))
+        .extend_pairs(effective_query.iter().map(|(name, value)| (name, value)))
         .append_pair("sign", &signature);
     Ok(url)
 }
@@ -1751,14 +1800,16 @@ async fn read_envelope(response: reqwest::Response) -> Result<Envelope, SendRout
     Ok(envelope)
 }
 
-fn decode_data(envelope: &Envelope) -> Result<Value, SendRouteError> {
+fn decode_data(envelope: &Envelope, brand: &BrandProfile) -> Result<Value, SendRouteError> {
     match envelope.encrypt_type {
         Some(1) => {
             let encoded = envelope
                 .data
                 .as_str()
                 .ok_or(SendRouteError::InvalidResponse)?;
-            let plain = decrypt_payload(encoded).map_err(|_| SendRouteError::InvalidResponse)?;
+            let plain =
+                decrypt_payload_with(encoded, &brand.response_aes_key, &brand.response_aes_iv)
+                    .map_err(|_| SendRouteError::InvalidResponse)?;
             serde_json::from_slice(&plain).map_err(|_| SendRouteError::InvalidResponse)
         }
         Some(0) | None => Ok(envelope.data.clone()),
@@ -1782,6 +1833,7 @@ mod tests {
             region: "cn".to_owned(),
             language: "zh-CN".to_owned(),
             vin_code: None,
+            brand: BrandProfile::nio(),
         }
     }
 
@@ -2083,9 +2135,14 @@ mod tests {
         }))
         .unwrap();
 
-        let parsed =
-            parse_route_plan_envelope("veh-bound-123", Some((39.01, 117.70)), envelope, true)
-                .unwrap();
+        let parsed = parse_route_plan_envelope(
+            "veh-bound-123",
+            Some((39.01, 117.70)),
+            envelope,
+            true,
+            &BrandProfile::nio(),
+        )
+        .unwrap();
         assert_eq!(parsed.request_id.as_deref(), Some("req-plan-1"));
         assert_eq!(parsed.plans.len(), 1);
         let plan = &parsed.plans[0];
@@ -2282,9 +2339,14 @@ mod tests {
         }))
         .unwrap();
 
-        let parsed =
-            parse_route_plan_envelope("veh-bound-123", Some((39.01, 117.70)), envelope, false)
-                .unwrap();
+        let parsed = parse_route_plan_envelope(
+            "veh-bound-123",
+            Some((39.01, 117.70)),
+            envelope,
+            false,
+            &BrandProfile::nio(),
+        )
+        .unwrap();
         let plan = &parsed.plans[0];
         let upstream_val = serde_json::to_value(&plan.upstream_request).unwrap();
 
@@ -2324,7 +2386,15 @@ mod tests {
         let profile = test_profile();
         let mut get_query = common_query(&profile, 1764000000);
         get_query.push(("vehicle_id".to_owned(), profile.vehicle_id.clone()));
-        let get_url = signed_get_url(APP_ORIGIN, SWITCH_PATH, &get_query, "tok").unwrap();
+        let get_url = signed_get_url(
+            &profile.brand.app_origin,
+            SWITCH_PATH,
+            &get_query,
+            "tok",
+            &profile.brand.signing_salt,
+            profile.brand.sign_hash_type,
+        )
+        .unwrap();
         let get_pairs: HashMap<_, _> = get_url.query_pairs().into_owned().collect();
         assert_eq!(get_url.path(), SWITCH_PATH);
         assert_eq!(
@@ -2334,7 +2404,16 @@ mod tests {
         assert_eq!(get_pairs.get("sign").map(String::len), Some(32));
 
         let post_query = common_query(&profile, 1764000000);
-        let post_url = signed_post_url(APP_ORIGIN, SEND_PATH, &post_query, "{}", "tok").unwrap();
+        let post_url = signed_post_url(
+            &profile.brand.app_origin,
+            SEND_PATH,
+            &post_query,
+            "{}",
+            "tok",
+            &profile.brand.signing_salt,
+            profile.brand.sign_hash_type,
+        )
+        .unwrap();
         let post_pairs: HashMap<_, _> = post_url.query_pairs().into_owned().collect();
         assert_eq!(post_url.path(), SEND_PATH);
         assert_eq!(post_pairs.get("sign").map(String::len), Some(32));

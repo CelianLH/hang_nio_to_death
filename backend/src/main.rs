@@ -1,5 +1,6 @@
 mod analytics;
 mod api;
+mod brand;
 mod certificate_issuance;
 mod config;
 mod daily_checkin;
@@ -277,6 +278,11 @@ async fn build_state(
     tenant_persistence: Option<Arc<tenant_config::TenantPersistence>>,
     route_prefix: &str,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
+    tracing::debug!(
+        brand = config.brand.brand.as_str(),
+        is_default,
+        "building backend state"
+    );
     let provider = config
         .station
         .clone()
@@ -491,11 +497,12 @@ async fn backfill_station_rows(
     template: &StationTemplateConfig,
     stations: Vec<crate::models::SwapStation>,
 ) {
-    let provider = match NioStationProvider::new(StationConfig {
+    let mut provider = match NioStationProvider::new(StationConfig {
         key: "coordinate-backfill".to_owned(),
         name: "Coordinate backfill".to_owned(),
         url: template.url_template.clone(),
         headers: template.headers.clone(),
+        brand: template.brand.clone(),
     }) {
         Ok(provider) => provider,
         Err(error) => {
@@ -503,6 +510,9 @@ async fn backfill_station_rows(
             return;
         }
     };
+    if let Some(token) = template.bearer_token.clone() {
+        provider = provider.with_bearer_token(token);
+    }
     let total = stations.len();
     let mut updated = 0usize;
     for station in stations {

@@ -481,6 +481,8 @@ struct SwapEventPage: Decodable, Sendable {
 struct SwapStation: Decodable, Equatable, Identifiable, Sendable {
     let stationID: String
     let stationName: String
+    let latitude: Double?
+    let longitude: Double?
     let stationAddress: String?
     let operatorID: String?
     let operatorName: String?
@@ -494,6 +496,7 @@ struct SwapStation: Decodable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case stationID = "station_id"
         case stationName = "station_name"
+        case latitude, longitude
         case stationAddress = "station_address"
         case operatorID = "operator_id"
         case operatorName = "operator_name"
@@ -507,6 +510,8 @@ struct SwapStation: Decodable, Equatable, Identifiable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         stationID = try values.decode(String.self, forKey: .stationID)
         stationName = try values.decode(String.self, forKey: .stationName)
+        latitude = try values.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try values.decodeIfPresent(Double.self, forKey: .longitude)
         stationAddress = try values.decodeIfPresent(String.self, forKey: .stationAddress)
         operatorID = try values.decodeIfPresent(String.self, forKey: .operatorID)
         operatorName = try values.decodeIfPresent(String.self, forKey: .operatorName)
@@ -532,7 +537,71 @@ struct SwapStation: Decodable, Equatable, Identifiable, Sendable {
     }
 }
 
+
+struct StationDirectoryItem: Codable, Identifiable, Equatable, Sendable {
+    let stationID: String
+    let stationName: String
+    let stationAddress: String?
+    let operatorName: String?
+    let latitude: Double?
+    let longitude: Double?
+    let nameKey: String
+    let idKey: String
+    let searchKey: String
+    let compactKey: String
+    var id: String { stationID }
+    init(_ s: SwapStation) {
+        stationID = s.stationID
+        stationName = s.stationName
+        stationAddress = s.stationAddress
+        operatorName = s.operatorName
+        latitude = s.latitude
+        longitude = s.longitude
+        nameKey = s.stationName.lowercased()
+        idKey = s.stationID.lowercased()
+        let address = (s.stationAddress ?? "").lowercased()
+        searchKey = [nameKey, address, idKey, (s.operatorName ?? "").lowercased()].joined(separator: " ")
+        compactKey = StationDirectory.compact(nameKey + address)
+    }
+}
+
+struct StationDirectory: Codable, Sendable {
+    var refreshed: Date?
+    var items = [String: StationDirectoryItem]()
+    mutating func add(_ rows: [SwapStation]) {
+        for row in rows where !row.stationID.isEmpty && !row.stationName.isEmpty {
+            items[row.stationID] = StationDirectoryItem(row)
+        }
+    }
+    static func compact(_ text: String) -> String {
+        text.lowercased().filter { !$0.isWhitespace && !"市县区·•（）()".contains($0) }
+    }
+    nonisolated func find(_ input: String) async -> [StationDirectoryItem] {
+        matches(input)
+    }
+    func matches(_ input: String) -> [StationDirectoryItem] {
+        let q = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return [] }
+        var alias = Self.compact(q)
+        if alias.hasSuffix("换电站") { alias.removeLast(3) }
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init)
+        var hits = [(Int, StationDirectoryItem)]()
+        for item in items.values {
+            if Task.isCancelled { return [] }
+            if item.idKey == q || item.nameKey == q { hits.append((0,item)) }
+            else if item.nameKey.range(of: q, options: .literal) != nil || item.idKey.range(of: q, options: .literal) != nil { hits.append((1,item)) }
+            else if tokens.allSatisfy({ item.searchKey.range(of: $0, options: .literal) != nil }) { hits.append((2,item)) }
+            else if alias.count >= 2 && item.compactKey.range(of: alias, options: .literal) != nil { hits.append((3,item)) }
+        }
+        return hits.sorted {
+            ($0.0, $0.1.stationName, $0.1.stationID) < ($1.0, $1.1.stationName, $1.1.stationID)
+        }.map(\.1)
+    }
+}
+
+
 struct SwapStationPage: Decodable, Sendable {
+    let source: String?
     let items: [SwapStation]
     let limit: Int
     let offset: Int

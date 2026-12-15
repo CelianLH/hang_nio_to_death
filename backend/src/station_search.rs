@@ -2,25 +2,13 @@
 
 use std::{sync::Arc, time::Duration};
 
-use aes::Aes128;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use chrono::Utc;
-use md5::{Digest as _, Md5};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
-use crate::config::VehicleConfig;
-
-type Aes128CbcDec = cbc::Decryptor<Aes128>;
-
-const APP_ORIGIN: &str = "https://app.nio.com";
-const SEARCH_PATH: &str = "/app/api/pe/map/resources/v1/scene/search";
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
-const RESPONSE_KEY: &[u8; 16] = b"kc1$[41_fpqxeg70";
-const RESPONSE_IV: &[u8; 16] = b"g3QNdti5qCEoFVCj";
+use crate::{brand::BrandProfile, config::VehicleConfig, provider::decrypt_payload_with};
 
 #[derive(Clone)]
 pub struct NioStationSearchClient {
@@ -107,13 +95,13 @@ struct SearchItem {
 
 impl NioStationSearchClient {
     pub fn new(profile: VehicleConfig) -> Result<Self, StationSearchError> {
+        let user_agent = profile
+            .brand
+            .station_search_user_agent(&profile.app_version);
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
-            .user_agent(format!(
-                "NextevCar/{} (independent Rust station-search client)",
-                profile.app_version
-            ))
+            .user_agent(user_agent)
             .build()
             .map_err(StationSearchError::Request)?;
         Ok(Self {
@@ -135,7 +123,7 @@ impl NioStationSearchClient {
             ("biz_type".to_owned(), "front_page".to_owned()),
         ];
         let bearer_token = self.profile.current_bearer_token();
-        let url = signed_url(query, &bearer_token)?;
+        let url = signed_url(&self.profile.brand, query, &bearer_token)?;
         let response = self
             .http
             .get(url)
@@ -161,7 +149,7 @@ impl NioStationSearchClient {
             ));
         }
         let request_id = envelope.request_id.clone();
-        let data: SearchData = serde_json::from_value(decode_data(&envelope)?)
+        let data: SearchData = serde_json::from_value(decode_data(&envelope, &self.profile.brand)?)
             .map_err(|_| StationSearchError::InvalidResponse)?;
         Ok(SwapStationSearchResult {
             query: name,
@@ -183,7 +171,16 @@ pub(crate) fn normalize_search_name(value: &str) -> Result<String, StationSearch
     Ok(value.to_owned())
 }
 
-fn signed_url(query: Vec<(String, String)>, bearer_token: &str) -> Result<Url, StationSearchError> {
+fn signed_url(
+    brand: &BrandProfile,
+    mut query: Vec<(String, String)>,
+    bearer_token: &str,
+) -> Result<Url, StationSearchError> {
+    if let Some((key, value)) = brand.sign_hash_type.query_param()
+        && !query.iter().any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        query.push((key.to_owned(), value.to_owned()));
+    }
     let mut canonical = query.clone();
     canonical.sort();
     let canonical = canonical
@@ -193,17 +190,20 @@ fn signed_url(query: Vec<(String, String)>, bearer_token: &str) -> Result<Url, S
         .join("&");
     // This map endpoint signs decoded UTF-8 values. Url handles wire encoding
     // separately; percent-encoding the Chinese search term before hashing is rejected.
-    let material = format!("GET{SEARCH_PATH}?{canonical}{SIGNING_SALT}Bearer {bearer_token}");
-    let signature = format!("{:x}", Md5::digest(material.as_bytes()));
-    let mut url = Url::parse(APP_ORIGIN).map_err(|_| StationSearchError::InvalidUrl)?;
-    url.set_path(SEARCH_PATH);
+    let material = format!(
+        "GET{}?{canonical}{}Bearer {bearer_token}",
+        brand.station_search_path, brand.signing_salt
+    );
+    let signature = brand.sign_hash_type.digest_hex(&material);
+    let mut url = Url::parse(&brand.app_origin).map_err(|_| StationSearchError::InvalidUrl)?;
+    url.set_path(&brand.station_search_path);
     url.query_pairs_mut()
         .extend_pairs(query)
         .append_pair("sign", &signature);
     Ok(url)
 }
 
-fn decode_data(envelope: &Envelope) -> Result<Value, StationSearchError> {
+fn decode_data(envelope: &Envelope, brand: &BrandProfile) -> Result<Value, StationSearchError> {
     match envelope.encrypt_type {
         0 => Ok(envelope.data.clone()),
         1 => {
@@ -211,12 +211,9 @@ fn decode_data(envelope: &Envelope) -> Result<Value, StationSearchError> {
                 .data
                 .as_str()
                 .ok_or(StationSearchError::InvalidResponse)?;
-            let ciphertext = BASE64
-                .decode(encoded)
-                .map_err(|_| StationSearchError::Decryption)?;
-            let plaintext = Aes128CbcDec::new(RESPONSE_KEY.into(), RESPONSE_IV.into())
-                .decrypt_padded_vec_mut::<Pkcs7>(&ciphertext)
-                .map_err(|_| StationSearchError::Decryption)?;
+            let plaintext =
+                decrypt_payload_with(encoded, &brand.response_aes_key, &brand.response_aes_iv)
+                    .map_err(|_| StationSearchError::Decryption)?;
             serde_json::from_slice(&plaintext).map_err(|_| StationSearchError::InvalidResponse)
         }
         _ => Err(StationSearchError::InvalidResponse),
@@ -295,6 +292,7 @@ mod tests {
     #[test]
     fn signs_decoded_chinese_values_but_encodes_wire_query() {
         let url = signed_url(
+            &BrandProfile::nio(),
             vec![("keywords".to_owned(), "红星美凯龙".to_owned())],
             "token",
         )

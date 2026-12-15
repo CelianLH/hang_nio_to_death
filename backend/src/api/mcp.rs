@@ -97,7 +97,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "nio_stations",
-        description: "List known swap stations; query supports limit, offset and q.",
+        description: "List known swap stations with limit and offset. A non-empty q searches NIO and merges cached results.",
         method: "GET",
         path: "/api/v1/stations",
         query_keys: &["limit", "offset", "q"],
@@ -105,7 +105,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "nio_search_stations",
-        description: "Search stations locally, then remotely if needed; query requires name.",
+        description: "Search NIO for every keyword, merging cached station matches by ID. Local results are a fallback. Query requires name.",
         method: "GET",
         path: "/api/v1/stations/search",
         query_keys: &["name"],

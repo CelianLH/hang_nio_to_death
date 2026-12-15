@@ -22,6 +22,33 @@ fn allowed_extra(name: &str) -> bool {
         name,
         "NIO_ACCOUNT_ID"
             | "NIO_VEHICLE_VIN"
+            | "NIO_BRAND"
+            | "NIO_APP_ORIGIN"
+            | "NIO_STATUS_ORIGIN"
+            | "NIO_SWITCH_CARS_ORIGIN"
+            | "NIO_GATEWAY_ORIGIN"
+            | "NIO_SIGNING_SALT"
+            | "NIO_SIGN_HASH_TYPE"
+            | "NIO_LOGIN_HASH_TYPE"
+            | "NIO_MOBILE_AES_KEY"
+            | "NIO_MOBILE_AES_IV"
+            | "NIO_RESPONSE_AES_KEY"
+            | "NIO_RESPONSE_AES_IV"
+            | "NIO_USER_AGENT"
+            | "NIO_LOGIN_USER_AGENT"
+            | "NIO_VEHICLE_USER_AGENT"
+            | "NIO_SMS_PATH"
+            | "NIO_LOGIN_PATH"
+            | "NIO_WIDGET_INFO_PATH"
+            | "NIO_SWITCH_CARS_PATH"
+            | "NIO_STATION_PATH_PREFIX"
+            | "NIO_NEARBY_AROUND_PATH"
+            | "NIO_STATION_SEARCH_PATH"
+            | "NIO_COUPON_PATH"
+            | "NIO_CHECKIN_PATH"
+            | "NIO_ORDER_DETAIL_PATH_PREFIX"
+            | "NIO_SWAP_MODEL_TYPE"
+            | "NIO_SWAP_MODEL_TYPE_YEAR"
             | "STATION_KEY"
             | "STATION_NAME"
             | "STATION_URL"
@@ -420,5 +447,45 @@ mod tests {
         assert!(schema_for("a-b").is_err());
         let url = schema_database_url("postgres://localhost/nio", "tenant_alice_2").unwrap();
         assert!(url.contains("search_path%3Dtenant_alice_2"));
+    }
+
+    #[test]
+    fn tenant_input_accepts_onvo_brand_overrides() {
+        let input = format!(
+            "API_KEY={}\n\
+             NIO_BEARER_TOKEN=tok\n\
+             NIO_VEHICLE_ID=veh-onvo\n\
+             NIO_DEVICE_ID={}\n\
+             NIO_APP_ID=20001\n\
+             NIO_APP_VERSION=2.1.0\n\
+             NIO_REGION=cn\n\
+             NIO_LANGUAGE=zh-CN\n\
+             NIO_BRAND=onvo\n\
+             NIO_SIGNING_SALT=onvo-salt\n\
+             NIO_SWITCH_CARS_ORIGIN=https://icar.onvo.cn\n\
+             NIO_SIGN_HASH_TYPE=sha256\n\
+             NIO_LOGIN_HASH_TYPE=sha256\n",
+            "a".repeat(32),
+            "b".repeat(32),
+        );
+        let creds = TenantCredentials::from_input(&input).unwrap();
+        let overrides = creds.overrides();
+        assert_eq!(overrides.get("NIO_BRAND").map(String::as_str), Some("onvo"));
+        assert_eq!(
+            overrides.get("NIO_SIGNING_SALT").map(String::as_str),
+            Some("onvo-salt")
+        );
+        assert_eq!(
+            overrides.get("NIO_SIGN_HASH_TYPE").map(String::as_str),
+            Some("sha256")
+        );
+        assert_eq!(
+            overrides.get("NIO_LOGIN_HASH_TYPE").map(String::as_str),
+            Some("sha256")
+        );
+        assert_eq!(
+            overrides.get("NIO_SWITCH_CARS_ORIGIN").map(String::as_str),
+            Some("https://icar.onvo.cn")
+        );
     }
 }

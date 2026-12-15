@@ -14,6 +14,7 @@ final class StationViewModel: ObservableObject {
         didSet {
             guard let message = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !message.isEmpty else { return }
+            refreshFailed = true
             failureNotice = APIErrorNotice(message: message)
         }
     }
@@ -92,17 +93,31 @@ final class StationViewModel: ObservableObject {
     var readyCount: Int { visibleBatteries.filter { $0.status == .ready }.count }
     var chargingCount: Int { visibleBatteries.filter { $0.status == .charging }.count }
     var occupiedCount: Int { visibleBatteries.filter { $0.status == .occupied }.count }
-    var allowsSwap: Bool { stationServiceState?.allowsSwap ?? true }
+    @Published private(set) var refreshFailed = false
+    var isStale: Bool {
+        guard let lastUpdated else { return refreshFailed }
+        let age = Date().timeIntervalSince(lastUpdated)
+        return refreshFailed || age < 0 || age >= 90
+    }
+    var allowsSwap: Bool {
+        !isLoading && !isStale && lastUpdated != nil && stationServiceState?.allowsSwap == true
+    }
+    var unavailableLabel: String {
+        if isStale { return "数据已过期，请刷新" }
+        if isLoading { return "正在确认站点状态" }
+        if lastUpdated == nil { return "等待站点实况" }
+        return stationServiceState?.unavailableLabel ?? "状态未知"
+    }
 
     /// Marks a backend station lookup as in flight; keeps the current batteries
     /// on screen when the same station is refreshed.
     @discardableResult
-    func beginExternalRefresh(name: String?) -> UUID {
+    func beginExternalRefresh(name: String?, stationID: String? = nil) -> UUID {
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
         let token = UUID()
         refreshToken = token
-        if currentRequestName != name {
+        if currentRequestName != name || (stationID != nil && stationServiceState?.live?.stationID != stationID) {
             batteries = []
             feeInfo = nil
             stationServiceState = nil
@@ -145,7 +160,8 @@ final class StationViewModel: ObservableObject {
         batteries = snapshot.batteries
         feeInfo = snapshot.feeInfo
         stationServiceState = snapshot.serviceState
-        lastUpdated = .now
+        lastUpdated = snapshot.serviceState?.live?.observed
+        refreshFailed = false
         errorMessage = nil
         isLoading = false
     }
@@ -227,6 +243,7 @@ final class StationViewModel: ObservableObject {
             feeInfo = snapshot.feeInfo
             stationServiceState = snapshot.serviceState
             lastUpdated = Date()
+            refreshFailed = false
         } catch where error.isTaskCancellation {
             return
         } catch {

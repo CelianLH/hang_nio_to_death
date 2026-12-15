@@ -7,7 +7,6 @@ use aes::Aes256;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 use chrono::Utc;
-use md5::{Digest, Md5};
 use rand::{Rng, distributions::Uniform};
 use reqwest::{
     Client,
@@ -19,13 +18,7 @@ use thiserror::Error;
 use url::Url;
 use uuid::Uuid;
 
-const ORIGIN: &str = "https://app.nio.com";
-const SMS_PATH: &str = "/n/a/user/encryption/access/verification_code";
-const LOGIN_PATH: &str = "/n/a/user/encryption/access/app/login";
-const SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
-// NIO App 6.9.0 AccountUtils protocol constants. They only obfuscate the phone field.
-const MOBILE_KEY: &[u8; 32] = b"13579bdf02468ace13579bdf02468ace";
-const MOBILE_IV: &[u8; 16] = b"2468ace13579bdf0";
+use crate::brand::{BrandProfile, LoginHashType};
 
 #[derive(Clone)]
 pub struct LoginProfile {
@@ -34,6 +27,7 @@ pub struct LoginProfile {
     pub lang: String,
     pub app_ver: String,
     pub device_id: String,
+    pub brand: BrandProfile,
 }
 
 pub struct NioLogin {
@@ -109,7 +103,11 @@ impl NioLogin {
             return Err(LoginError::InvalidInput);
         }
         let _sms_guard = self.sms_gate.lock().await;
-        let mobile = encrypt_mobile(&input.mobile)?;
+        let mobile = encrypt_mobile_with(
+            &input.mobile,
+            &self.profile.brand.mobile_aes_key,
+            &self.profile.brand.mobile_aes_iv,
+        )?;
         // A new SMS request supersedes the previous challenge, including when it fails.
         *self.pending.lock().unwrap() = None;
         let session_id = Uuid::new_v4();
@@ -127,7 +125,8 @@ impl NioLogin {
             ("nonce", nonce),
             ("terminal", r#"{"model":"iPad","name":"iPad"}"#.to_owned()),
         ];
-        let (payload, headers) = self.post(SMS_PATH, &form, session_id, None).await?;
+        let sms_path = self.profile.brand.sms_path.clone();
+        let (payload, headers) = self.post(&sms_path, &form, session_id, None).await?;
         check_business(&payload)?;
         let cookie = routing_cookie(&headers)?;
         let id = Uuid::new_v4();
@@ -169,8 +168,14 @@ impl NioLogin {
             ("terminal", r#"{"name":"iPad","model":"iPad"}"#.to_owned()),
             ("verification_code", input.verification_code),
         ];
+        let login_path = self.profile.brand.login_path.clone();
         let (payload, _) = self
-            .post(LOGIN_PATH, &form, pending.session_id, Some(&pending.cookie))
+            .post(
+                &login_path,
+                &form,
+                pending.session_id,
+                Some(&pending.cookie),
+            )
             .await?;
         check_business(&payload)?;
         let data = payload
@@ -211,7 +216,14 @@ impl NioLogin {
             ("timestamp", Utc::now().timestamp().to_string()),
             ("device_id", self.profile.device_id.clone()),
         ];
-        let url = signed_url(path, &query, form)?;
+        let url = signed_url_with(
+            &self.profile.brand.app_origin,
+            path,
+            &self.profile.brand.signing_salt,
+            &query,
+            form,
+            self.profile.brand.login_hash_type,
+        )?;
         let mut request = self
             .client
             .post(url)
@@ -219,7 +231,7 @@ impl NioLogin {
             .header("Accept-Language", "zh-CN")
             .header(
                 "User-Agent",
-                format!("NextevCar/{} (iPad; iOS)", self.profile.app_ver),
+                self.profile.brand.login_user_agent(&self.profile.app_ver),
             )
             .header("x-request-session-id", session_id.to_string())
             .form(form);
@@ -240,17 +252,25 @@ impl NioLogin {
     }
 }
 
-fn encrypt_mobile(mobile: &str) -> Result<String, LoginError> {
-    let cipher = cbc::Encryptor::<Aes256>::new(MOBILE_KEY.into(), MOBILE_IV.into());
+fn encrypt_mobile_with(mobile: &str, key: &[u8; 32], iv: &[u8; 16]) -> Result<String, LoginError> {
+    let cipher = cbc::Encryptor::<Aes256>::new(key.into(), iv.into());
     Ok(STANDARD.encode(cipher.encrypt_padded_vec_mut::<Pkcs7>(mobile.as_bytes())))
 }
 
-fn signed_url(
+fn signed_url_with(
+    origin: &str,
     path: &str,
+    salt: &str,
     query: &[(&str, String)],
     form: &[(&str, String)],
+    hash_type: LoginHashType,
 ) -> Result<Url, LoginError> {
-    let query_encoded: Vec<String> = query
+    let mut effective_query = query.to_vec();
+    if hash_type == LoginHashType::Sha256 && !effective_query.iter().any(|(k, _)| *k == "hash_type")
+    {
+        effective_query.push(("hash_type", "sha256".to_owned()));
+    }
+    let query_encoded: Vec<String> = effective_query
         .iter()
         .map(|(k, v)| {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -258,15 +278,15 @@ fn signed_url(
             serializer.finish()
         })
         .collect();
-    let mut canonical = query_encoded.clone();
+    let mut canonical = query_encoded;
     canonical.extend(form.iter().map(|(k, v)| format!("{k}={v}")));
     canonical.sort();
-    let material = format!("POST{path}?{}{}", canonical.join("&"), SALT);
-    let sign = format!("{:x}", Md5::digest(material.as_bytes()));
+    let material = format!("POST{path}?{}{}", canonical.join("&"), salt);
+    let sign = hash_type.digest_hex(&material);
     let mut url =
-        Url::parse(&format!("{ORIGIN}{path}")).map_err(|_| LoginError::InvalidResponse)?;
+        Url::parse(&format!("{origin}{path}")).map_err(|_| LoginError::InvalidResponse)?;
     url.query_pairs_mut()
-        .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
+        .extend_pairs(effective_query.iter().map(|(k, v)| (*k, v.as_str())))
         .append_pair("sign", &sign);
     Ok(url)
 }
@@ -317,17 +337,19 @@ fn check_business(payload: &Value) -> Result<(), LoginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brand::{NIO_MOBILE_AES_IV, NIO_MOBILE_AES_KEY, NIO_SIGNING_SALT};
 
     #[test]
     fn mobile_encryption_matches_independent_openssl_vector() {
         assert_eq!(
-            encrypt_mobile("13800138000").unwrap(),
+            encrypt_mobile_with("13800138000", &NIO_MOBILE_AES_KEY, &NIO_MOBILE_AES_IV).unwrap(),
             "IPPex/GQGfxQsJle8zdUaQ=="
         );
     }
 
     #[test]
     fn sms_signature_matches_python_client_vector() {
+        let brand = BrandProfile::nio();
         let device = "a".repeat(32);
         let query = vec![
             ("app_id", "10002".into()),
@@ -346,10 +368,64 @@ mod tests {
             ("nonce", "A".repeat(32)),
             ("terminal", r#"{"model":"iPad","name":"iPad"}"#.into()),
         ];
-        let url = signed_url(SMS_PATH, &query, &form).unwrap();
+        let url = signed_url_with(
+            &brand.app_origin,
+            &brand.sms_path,
+            NIO_SIGNING_SALT,
+            &query,
+            &form,
+            brand.login_hash_type,
+        )
+        .unwrap();
         assert_eq!(
             url.query_pairs().find(|(key, _)| key == "sign").unwrap().1,
             "962bf54bd43c41ebc93bb6fbcbbcb93c"
+        );
+    }
+
+    #[test]
+    fn custom_brand_origin_and_salt_produce_distinct_login_url() {
+        let onvo = BrandProfile::onvo_base("custom-onvo-salt");
+        let query = vec![("timestamp", "1700000000".into())];
+        let form = vec![("device_id", "a".repeat(32))];
+        let url = signed_url_with(
+            &onvo.app_origin,
+            &onvo.sms_path,
+            &onvo.signing_salt,
+            &query,
+            &form,
+            onvo.login_hash_type,
+        )
+        .unwrap();
+        assert_eq!(url.host_str(), Some("app-alps.nio.com"));
+        assert_eq!(
+            url.query_pairs()
+                .find(|(k, _)| k == "hash_type")
+                .map(|(_, v)| v.into_owned())
+                .as_deref(),
+            Some("sha256")
+        );
+        let onvo_sign = url
+            .query_pairs()
+            .find(|(k, _)| k == "sign")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(onvo_sign.len(), 64);
+
+        let nio = BrandProfile::nio();
+        let nio_url = signed_url_with(
+            &nio.app_origin,
+            &nio.sms_path,
+            NIO_SIGNING_SALT,
+            &query,
+            &form,
+            nio.login_hash_type,
+        )
+        .unwrap();
+        assert_ne!(
+            onvo_sign,
+            nio_url.query_pairs().find(|(k, _)| k == "sign").unwrap().1
         );
     }
 

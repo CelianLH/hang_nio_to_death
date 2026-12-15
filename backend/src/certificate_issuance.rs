@@ -31,7 +31,7 @@ use crate::{
     },
 };
 
-const APP_ORIGIN: &str = "https://app.nio.com";
+// ONVO mTLS issuance endpoint (`tsp-alps.nio.com:4430`) and leaf pinning are deferred to P3.
 const ICAR_ORIGIN: &str = "https://icar.nio.com:4430";
 const ISSUE_PATH: &str = "/api/1/sec/mobile/user_device_cert";
 const MAX_FILE: u64 = 1024 * 1024;
@@ -275,10 +275,7 @@ impl IssuerHttp {
     ) -> Result<Self, IssueError> {
         let roots = load_roots(ca_pem)?;
         let tls = pem_tls_config(roots.clone(), cert_pem, key_pem)?;
-        let user_agent = format!(
-            "NextevCar/{} (independent Rust issuer)",
-            profile.app_version
-        );
+        let user_agent = profile.brand.issuer_user_agent(&profile.app_version);
         let icar = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
@@ -602,7 +599,7 @@ pub async fn run_cli(args: &[String], profile: Option<VehicleConfig>) -> Result<
     let key_payload = issuer
         .request(
             Method::GET,
-            APP_ORIGIN,
+            &issuer.profile.brand.app_origin,
             "/acc/2/get_encryption",
             &[("nonce".into(), nonce)],
             None,

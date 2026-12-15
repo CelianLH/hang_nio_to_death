@@ -14,6 +14,30 @@ import WidgetKit
 
 struct NIOPowerSwapAssistTests {
 
+    @Test func stationObservationNeverSubstitutesReceiptTimeForMissingEvidence() {
+        let captured = "2026-12-14T11:59:50Z"
+        let serverDate = "Mon, 14 Dec 2026 12:00:00 GMT"
+        let received = Date(timeIntervalSince1970: 1_797_249_600)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: nil, httpDate: serverDate, httpAge: nil, receivedAt: received
+        ) == nil)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: captured, httpDate: nil, httpAge: nil, receivedAt: received
+        ) == nil)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: captured, httpDate: "invalid", httpAge: nil, receivedAt: received
+        ) == nil)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: captured, httpDate: serverDate, httpAge: "broken", receivedAt: received
+        ) == nil)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: "2026-12-14T12:00:06Z", httpDate: serverDate, httpAge: nil, receivedAt: received
+        ) == nil)
+        #expect(StationObservationClock.observedAt(
+            capturedAt: captured, httpDate: serverDate, httpAge: "20", receivedAt: received
+        ) == received.addingTimeInterval(-30))
+    }
+
     @Test func serverSentEventParserSupportsCommentsMultilineDataAndRetry() throws {
         var parser = ServerSentEventParser()
         #expect(parser.consume(line: ": heartbeat") == nil)

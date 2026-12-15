@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">换电助手</string>
+    <string name="notification_channel_live_name">实时充电与换电进度</string>
+    <string name="notification_channel_live_desc">显示实时充电进度与换电排队状态</string>
+    <string name="widget_vehicle_label">爱车电量与状态</string>
+    <string name="widget_vehicle_desc">显示车辆实时电量、续航与舱内温度</string>
+    <string name="widget_vehicle_compact_label">车辆状态（1×2 精简）</string>
+    <string name="widget_vehicle_compact_desc">1×2 紧凑电量与续航卡片，可自由缩放</string>
+    <string name="widget_station_label">换电站实时库存</string>
+    <string name="widget_station_desc">显示常用或最近换电站可用电池与排队</string>
+    <string name="widget_station_compact_label">换电站库存（1×2 精简）</string>
+    <string name="widget_station_compact_desc">1×2 紧凑换电站余量卡片，可自由缩放</string>
+    <string name="tile_lock_label">一键锁车</string>
+    <string name="tile_ac_label">开启空调</string>
+    <string name="tile_find_label">鸣笛寻车</string>
+</resources>

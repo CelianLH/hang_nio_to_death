@@ -5,23 +5,20 @@
 use std::{collections::BTreeMap, env, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
-use md5::{Digest as _, Md5};
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde::Serialize;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::{
+    brand::BrandProfile,
     config::VehicleConfig,
-    provider::decrypt_payload,
+    provider::decrypt_payload_with,
     route_estimate::{straight_line_km, valid_coordinate},
 };
 
-const APP_ORIGIN: &str = "https://app.nio.com";
-const AROUND_PATH: &str = "/app/api/pe/map/resources/v1/scene/around/recall";
-const SIGNING_SALT: &str = "2bc9b00fdcf8f7ded6d77afdd7077e79";
-const CAPTURED_ZOOM_LEVEL: u8 = 14;
-const CAPTURED_SCREEN_RATIO: f64 = 1.4586666666666666;
+pub(crate) const CAPTURED_ZOOM_LEVEL: u8 = 14;
+pub(crate) const CAPTURED_SCREEN_RATIO: f64 = 1.4586666666666666;
 
 #[derive(Clone)]
 pub struct NioNearbyStationClient {
@@ -69,7 +66,11 @@ pub struct NearbyStationResult {
 
 impl NioNearbyStationClient {
     pub fn new(profile: VehicleConfig) -> Result<Self, NearbyError> {
-        let model_type = env::var("NIO_SWAP_MODEL_TYPE").unwrap_or_else(|_| "ET5T".to_owned());
+        let model_type = env::var("NIO_SWAP_MODEL_TYPE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| profile.brand.default_model_type.clone());
         if model_type.is_empty()
             || model_type.len() > 40
             || !model_type
@@ -78,10 +79,11 @@ impl NioNearbyStationClient {
         {
             return Err(NearbyError::InvalidModel);
         }
+        let user_agent = profile.brand.app_user_agent(&profile.app_version);
         let http = Client::builder()
             .timeout(Duration::from_secs(20))
             .redirect(Policy::none())
-            .user_agent(format!("NextevCar/{}", profile.app_version))
+            .user_agent(user_agent)
             .build()
             .map_err(|error| NearbyError::Request(error.without_url()))?;
         Ok(Self {
@@ -96,10 +98,34 @@ impl NioNearbyStationClient {
         latitude: f64,
         longitude: f64,
     ) -> Result<NearbyStationResult, NearbyError> {
+        self.search_view(
+            (latitude, longitude),
+            (latitude, longitude),
+            CAPTURED_ZOOM_LEVEL,
+            CAPTURED_SCREEN_RATIO,
+        )
+        .await
+    }
+
+    pub async fn search_view(
+        &self,
+        (latitude, longitude): (f64, f64),
+        vehicle: (f64, f64),
+        zoom: u8,
+        ratio: f64,
+    ) -> Result<NearbyStationResult, NearbyError> {
         if !valid_coordinate(latitude, longitude) {
             return Err(NearbyError::InvalidCoordinates);
         }
-        let body = request_body(&self.profile, &self.model_type, latitude, longitude);
+        let body = request_body(
+            &self.profile,
+            &self.model_type,
+            latitude,
+            longitude,
+            vehicle,
+            zoom,
+            ratio,
+        );
         let body = serde_json::to_string(&body).map_err(|_| NearbyError::InvalidResponse)?;
         let query = vec![
             ("app_id".to_owned(), self.profile.app_id.clone()),
@@ -116,7 +142,7 @@ impl NioNearbyStationClient {
             ("scene_info".to_owned(), "auto".to_owned()),
         ];
         let bearer_token = self.profile.current_bearer_token();
-        let url = signed_url(&query, &body, &bearer_token)?;
+        let url = signed_url(&self.profile.brand, &query, &body, &bearer_token)?;
         let response = self
             .http
             .post(url)
@@ -148,7 +174,12 @@ impl NioNearbyStationClient {
                     .get("data")
                     .and_then(Value::as_str)
                     .ok_or(NearbyError::InvalidResponse)?;
-                let plain = decrypt_payload(encoded).map_err(|_| NearbyError::InvalidResponse)?;
+                let plain = decrypt_payload_with(
+                    encoded,
+                    &self.profile.brand.response_aes_key,
+                    &self.profile.brand.response_aes_iv,
+                )
+                .map_err(|_| NearbyError::InvalidResponse)?;
                 serde_json::from_slice(&plain).map_err(|_| NearbyError::InvalidResponse)?
             }
             Some(0) | None => envelope
@@ -158,36 +189,56 @@ impl NioNearbyStationClient {
             _ => return Err(NearbyError::InvalidResponse),
         };
         let fetched_at = Utc::now();
-        Ok(parse_result(&data, latitude, longitude, fetched_at))
+        let mut result = parse_result(&data, latitude, longitude, fetched_at);
+        result.viewport_zoom_level = zoom;
+        result.viewport_screen_ratio = ratio;
+        Ok(result)
     }
 }
 
-fn request_body(profile: &VehicleConfig, model_type: &str, latitude: f64, longitude: f64) -> Value {
+fn request_body(
+    profile: &VehicleConfig,
+    model_type: &str,
+    latitude: f64,
+    longitude: f64,
+    vehicle: (f64, f64),
+    zoom: u8,
+    ratio: f64,
+) -> Value {
     json!({
         "latitude": latitude,
         "longitude": longitude,
         "recall_latitude": latitude,
         "recall_longitude": longitude,
-        "zoom_level": CAPTURED_ZOOM_LEVEL,
-        "screen_ratio": CAPTURED_SCREEN_RATIO,
+        "zoom_level": zoom,
+        "screen_ratio": ratio,
         "with_recall": true,
         "filter": {"resource_types": "PS"},
         "vehicle_info": {
             "vehicle_id": profile.vehicle_id,
             "model_type": model_type,
             "model_type_year": "G1.2",
-            "vehicle_latitude": latitude,
-            "vehicle_longitude": longitude
+            "vehicle_latitude": vehicle.0,
+            "vehicle_longitude": vehicle.1
         }
     })
 }
 
 fn signed_url(
+    brand: &BrandProfile,
     query: &[(String, String)],
     body: &str,
     bearer_token: &str,
 ) -> Result<Url, NearbyError> {
-    let mut canonical = query
+    let mut effective_query = query.to_vec();
+    if let Some((key, value)) = brand.sign_hash_type.query_param()
+        && !effective_query
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        effective_query.push((key.to_owned(), value.to_owned()));
+    }
+    let mut canonical = effective_query
         .iter()
         .map(|(name, value)| {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -197,15 +248,16 @@ fn signed_url(
     canonical.push(format!("jsonBody={body}"));
     canonical.sort();
     let material = format!(
-        "POST{AROUND_PATH}?{}{}Bearer {bearer_token}",
+        "POST{}?{}{}Bearer {bearer_token}",
+        brand.nearby_around_path,
         canonical.join("&"),
-        SIGNING_SALT
+        brand.signing_salt
     );
-    let signature = format!("{:x}", Md5::digest(material.as_bytes()));
-    let mut url = Url::parse(APP_ORIGIN).map_err(|_| NearbyError::InvalidUrl)?;
-    url.set_path(AROUND_PATH);
+    let signature = brand.sign_hash_type.digest_hex(&material);
+    let mut url = Url::parse(&brand.app_origin).map_err(|_| NearbyError::InvalidUrl)?;
+    url.set_path(&brand.nearby_around_path);
     url.query_pairs_mut()
-        .extend_pairs(query.iter().map(|(name, value)| (name, value)))
+        .extend_pairs(effective_query.iter().map(|(name, value)| (name, value)))
         .append_pair("sign", &signature);
     Ok(url)
 }
@@ -265,7 +317,10 @@ fn parse_result(
             .entry(id.to_owned())
             .or_insert_with(|| NearbyStation {
                 station_id: id.to_owned(),
-                name: names.get(id).cloned(),
+                name: names
+                    .get(id)
+                    .cloned()
+                    .or_else(|| pin.get("name").and_then(Value::as_str).map(str::to_owned)),
                 latitude: station_latitude,
                 longitude: station_longitude,
                 straight_line_distance_km: (distance * 10.0).round() / 10.0,
