@@ -7,7 +7,7 @@ import com.shuto.happyvalley.niopowerswapassist.core.security.NioDirectConfig;
 
 public class Prefs {
 
-    private static final String NAME = "niokey";
+    private static final String NAME = "nio_remote";
 
     /** 已从官方 liblgchamber 解密链路上取得的全局签名密钥（服务端已认可）。 */
     public static final String DEFAULT_SECRET = BuildConfig.NIO_APP_SECRET;
