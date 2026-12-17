@@ -30,7 +30,6 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import com.shuto.happyvalley.niopowerswapassist.MainActivity
 import com.shuto.happyvalley.niopowerswapassist.NioAssistApplication
-import com.shuto.happyvalley.niopowerswapassist.core.designsystem.AppDesignStyle
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatteryReadinessMapper
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatterySlotStatus
 import com.shuto.happyvalley.niopowerswapassist.core.domain.CoordTransform
@@ -51,7 +50,6 @@ class StationStatusWidget : GlanceAppWidget() {
         }
         val station = repo.activeStation.value
         val prefs = runCatching { repo.configStore.preferencesFlow.first() }.getOrNull()
-        val isMaterial = prefs?.designStyle == AppDesignStyle.MATERIAL_YOU
         val preferredTier = prefs?.preferredBatteryType ?: BatteryReadinessMapper.ALL_BATTERY_TYPES
         val visible = station?.let { BatteryReadinessMapper.filterBatteries(it.batteries, preferredTier) }.orEmpty()
         val readyCount = visible.count { it.status == BatterySlotStatus.READY }
@@ -69,12 +67,12 @@ class StationStatusWidget : GlanceAppWidget() {
         }
         val shortName = station?.stationName?.let(WidgetTextFormatter::shortStationName)
             ?.takeIf { it.isNotBlank() } ?: "换电站库存"
-        val palette = WidgetLayoutSupport.palette(isMaterial)
+        val palette = WidgetLayoutSupport.palette(false)
 
         provideContent {
             GlanceTheme {
                 val size = LocalSize.current
-                val corner = if (isMaterial) 22.dp else 18.dp
+                val corner = 20.dp
                 when {
                     size.height < 90.dp -> StationStripContent(station, shortName, readyCount, chargingCount, palette, corner)
                     size.width < 105.dp -> StationNarrowVerticalContent(station, shortName, readyCount, chargingCount, palette, corner)
@@ -258,7 +256,7 @@ private fun StationSquareContent(
 
         if (station == null) {
             Text(
-                text = "暂无缓存，点此刷新",
+                text = "暂无数据，点此刷新",
                 style = TextStyle(color = palette.secondaryText, fontSize = 12.sp),
                 maxLines = 1
             )
@@ -363,7 +361,7 @@ private fun StationWideContent(
 
         if (station == null) {
             Text(
-                text = "暂无换电站缓存，点此刷新",
+                text = "暂无换电站数据，点此刷新",
                 style = TextStyle(color = palette.secondaryText, fontSize = 12.sp),
                 maxLines = 1
             )

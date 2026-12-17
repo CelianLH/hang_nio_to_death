@@ -24,7 +24,14 @@ class WidgetRefreshWorker(
         val app = applicationContext as NioAssistApplication
         val repo = app.container.repository
         val config = repo.configStore.currentConfig()
-        if (config.isConfigured) {
+        val mode = repo.configStore.currentBackendMode()
+        val direct = repo.configStore.currentDirectConfig()
+        val configured = if (mode == com.shuto.happyvalley.niopowerswapassist.core.security.BackendMode.REMOTE) {
+            config.isConfigured
+        } else {
+            direct.isConfigured
+        }
+        if (configured) {
             runCatching { repo.refreshVehicleAndOrders() }
             runCatching { repo.refreshCurrentStation() }
             LiveProgressNotifier(applicationContext).update(

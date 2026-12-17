@@ -8,17 +8,33 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import com.shuto.happyvalley.niopowerswapassist.NioAssistApplication
 import com.shuto.happyvalley.niopowerswapassist.core.domain.VehicleControlAction
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 abstract class BaseVehicleTileService(
     private val targetAction: VehicleControlAction,
     private val requestCode: Int
 ) : TileService() {
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onStartListening() {
         super.onStartListening()
-        val tile = qsTile ?: return
         val repo = (application as NioAssistApplication).container.repository
-        val dash = repo.dashboard.value
+        renderTile(repo.dashboard.value)
+        scope.launch {
+            if (repo.dashboard.value == null) {
+                runCatching { repo.loadCachedState() }
+            }
+            runCatching { repo.refreshVehicleAndOrders() }
+            renderTile(repo.dashboard.value)
+        }
+    }
+
+    private fun renderTile(dash: com.shuto.happyvalley.niopowerswapassist.core.domain.VehicleDashboardUi?) {
+        val tile = qsTile ?: return
         tile.state = Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when (targetAction) {

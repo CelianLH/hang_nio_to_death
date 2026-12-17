@@ -161,7 +161,16 @@ data class VehicleStatusPayload(
     @SerialName("position_status") val positionStatus: PositionStatusDto? = null,
     @SerialName("soc_status") val socStatus: SocStatusDto? = null,
     @SerialName("hvac_status") val hvacStatus: HvacStatusDto? = null,
-    @SerialName("door_status") val doorStatus: DoorStatusDto? = null
+    @SerialName("door_status") val doorStatus: DoorStatusDto? = null,
+    @SerialName("window_status") val windowStatus: WindowStatusDto? = null,
+    @SerialName("tyre_status") val tyreStatus: TyreStatusDto? = null,
+    @SerialName("light_status") val lightStatus: LightStatusDto? = null,
+    @SerialName("ac_status") val acStatus: AcStatusDto? = null,
+    @SerialName("parking_mode_status") val parkingModeStatus: ParkingModeStatusDto? = null,
+    @SerialName("off_car_mode_status") val offCarModeStatus: OffCarModeStatusDto? = null,
+    @SerialName("offcar_mode_status") val offCarModeStatusAlt: OffCarModeStatusDto? = null,
+    @SerialName("find_me") val findMe: Int? = null,
+    @SerialName("find_me_open") val findMeOpen: Boolean? = null,
 )
 
 @Serializable
@@ -172,7 +181,36 @@ data class ConnectionStatusDto(
 @Serializable
 data class ExteriorStatusDto(
     val mileage: Double? = null,
-    @SerialName("vehicle_state") val vehicleState: Int? = null
+    @SerialName("vehicle_state") val vehicleState: Int? = null,
+    @SerialName("elec_tow_sts") val elecTowSts: Int? = null
+)
+
+@Serializable
+data class TyreStatusDto(
+    @SerialName("front_left_wheel_press_bar") val frontLeftPressBar: Float? = null,
+    @SerialName("front_left_wheel_temp") val frontLeftTemp: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("front_left_wheel_press_alarm") val frontLeftPressAlarm: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("front_left_wheel_temp_alarm") val frontLeftTempAlarm: Int? = null,
+    @SerialName("front_right_wheel_press_bar") val frontRightPressBar: Float? = null,
+    @SerialName("front_right_wheel_temp") val frontRightTemp: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("front_right_wheel_press_alarm") val frontRightPressAlarm: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("front_right_wheel_temp_alarm") val frontRightTempAlarm: Int? = null,
+    @SerialName("rear_left_wheel_press_bar") val rearLeftPressBar: Float? = null,
+    @SerialName("rear_left_wheel_temp") val rearLeftTemp: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("rear_left_wheel_press_alarm") val rearLeftPressAlarm: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("rear_left_wheel_temp_alarm") val rearLeftTempAlarm: Int? = null,
+    @SerialName("rear_right_wheel_press_bar") val rearRightPressBar: Float? = null,
+    @SerialName("rear_right_wheel_temp") val rearRightTemp: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("rear_right_wheel_press_alarm") val rearRightPressAlarm: Int? = null,
+    @Serializable(with = FlexibleFlagIntSerializer::class) @SerialName("rear_right_wheel_temp_alarm") val rearRightTempAlarm: Int? = null,
+)
+
+@Serializable
+data class LightStatusDto(
+    @SerialName("day_ti_runng_li_sts") val dayTiRunLiOn: Int? = null,
+    @SerialName("hazard_light_work_sts") val hazardLightWorkSts: Int? = null,
+    @SerialName("parking_light_le_on") val parkingLightLeOn: Int? = null,
+    @SerialName("parking_light_ri_on") val parkingLightRiOn: Int? = null,
 )
 
 @Serializable
@@ -215,12 +253,55 @@ data class SocStatusDto(
 @Serializable
 data class HvacStatusDto(
     val temperature: Double? = null,
-    @SerialName("outside_temperature") val outsideTemperature: Double? = null
+    @SerialName("outside_temperature") val outsideTemperature: Double? = null,
+    @SerialName("air_conditioner_on") val airConditionerOn: Boolean? = null,
+    @SerialName("hvac_rec_sts") val hvacRecSts: Int? = null,
+    @SerialName("ccu_acmax_lamp_req") val ccuAcMaxLampReq: Int? = null,
+    @SerialName("ccu_heating_max_lamp_req") val ccuHeatingMaxLampReq: Int? = null,
+    @SerialName("ccu_heatg_max_lamp_req") val ccuHeatgMaxLampReq: Int? = null,
+    @SerialName("ccu_max_defrst_sts") val ccuMaxDefrstSts: Int? = null
 )
 
 @Serializable
 data class DoorStatusDto(
-    @SerialName("vehicle_lock_status") val vehicleLockStatus: Int? = null
+    @SerialName("vehicle_lock_status") val vehicleLockStatus: Int? = null,
+    @SerialName("door_ajar_front_left_status") val doorAjarFrontLeft: Int? = null,
+    @SerialName("door_ajar_front_right_status") val doorAjarFrontRight: Int? = null,
+    @SerialName("door_ajar_rear_left_status") val doorAjarRearLeft: Int? = null,
+    @SerialName("door_ajar_rear_right_status") val doorAjarRearRight: Int? = null,
+    @SerialName("tailgate_ajar_status") val tailgateAjar: Int? = null,
+    @SerialName("engine_hood_ajar_status") val engineHoodAjar: Int? = null,
+)
+
+@Serializable
+data class AcStatusDto(
+    @SerialName("frnt_power_on") val frontPowerOn: Int? = null,
+    @SerialName("frnt_auto_on") val frontAutoOn: Int? = null,
+    @SerialName("frnt_le_temp") val frontLeftTemp: Double? = null,
+    @SerialName("frnt_ri_temp") val frontRightTemp: Double? = null,
+    @SerialName("max_ac_on") val maxAcOn: Int? = null,
+    @SerialName("max_heating_on") val maxHeatingOn: Int? = null,
+    @SerialName("hvac_mode") val hvacMode: Int? = null
+)
+
+@Serializable
+data class ParkingModeStatusDto(
+    @SerialName("defender_mode") val defenderMode: Int? = null,
+)
+
+@Serializable
+data class OffCarModeStatusDto(
+    @SerialName("defender_mode") val defenderMode: Int? = null,
+)
+
+@Serializable
+data class WindowStatusDto(
+    @SerialName("win_front_left_posn") val frontLeftPosition: Int? = null,
+    @SerialName("win_front_right_posn") val frontRightPosition: Int? = null,
+    @SerialName("win_rear_left_posn") val rearLeftPosition: Int? = null,
+    @SerialName("win_rear_right_posn") val rearRightPosition: Int? = null,
+    @SerialName("sun_roof_posn") val sunRoofPosition: Int? = null,
+    @SerialName("mirr_frnt_le_sts") val mirrorFrontLeftStatus: Int? = null,
 )
 
 @Serializable
@@ -411,6 +492,7 @@ data class StationLiveResponse(
     @SerialName("fee_notices") val feeNotices: List<String> = emptyList(),
     @SerialName("fee_timezone") val feeTimezone: String? = null,
     @SerialName("is_scannable") val isScannable: Boolean? = null,
+    @SerialName("status_text") val statusText: String? = null,
     val notification: String? = null,
     @SerialName("status_tags") val statusTags: List<StationStatusTagDto> = emptyList(),
     val queue: StationLiveQueueDto? = null
@@ -461,14 +543,20 @@ data class EnergyStats(
     @SerialName("current_month_swap_count") val currentMonthSwapCount: Int = 0,
     @SerialName("current_month_timezone") val currentMonthTimezone: String = "",
     @SerialName("actual_paid_cny_known") val actualPaidCnyKnown: Double = 0.0,
+    @SerialName("fee_breakdown_covered_count") val feeBreakdownCoveredCount: Int = 0,
+    @SerialName("paid_amount_covered_count") val paidAmountCoveredCount: Int = 0,
     @SerialName("coupon_discount_cny_known") val couponDiscountCnyKnown: Double = 0.0,
     @SerialName("swap_electricity_fee_cny_known") val swapElectricityFeeCnyKnown: Double = 0.0,
     @SerialName("swap_service_fee_cny_known") val swapServiceFeeCnyKnown: Double = 0.0,
     @SerialName("swap_total_fee_cny_known") val swapTotalFeeCnyKnown: Double = 0.0,
     @SerialName("swap_energy_kwh_known") val swapEnergyKwhKnown: Double = 0.0,
+    @SerialName("swap_energy_covered_count") val swapEnergyCoveredCount: Int = 0,
     @SerialName("charging_energy_kwh_estimated") val chargingEnergyKwhEstimated: Double? = null,
     @SerialName("charging_energy_kwh_from_power") val chargingEnergyKwhFromPower: Double = 0.0,
     @SerialName("charging_energy_kwh_from_soc") val chargingEnergyKwhFromSoc: Double = 0.0,
+    @SerialName("charging_segments_from_power") val chargingSegmentsFromPower: Int = 0,
+    @SerialName("charging_segments_from_soc") val chargingSegmentsFromSoc: Int = 0,
+    @SerialName("charging_segments_uncovered") val chargingSegmentsUncovered: Int = 0,
     @SerialName("total_energy_kwh_known") val totalEnergyKwhKnown: Double = 0.0,
     @SerialName("swap_energy_share_percent_of_known") val swapEnergySharePercentOfKnown: Double? = null,
     @SerialName("charging_energy_share_percent_of_known") val chargingEnergySharePercentOfKnown: Double? = null,

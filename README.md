@@ -19,6 +19,14 @@
 
 ---
 
+## Android 客户端
+
+Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack Compose，支持本机直连、自托管服务和手动凭据三种数据源，以及车辆状态、车控、换电站、充电/行程洞察、路线、2D 车图、胎压胎温、桌面小组件和可选 Unity 3D 车库。官方 Unity 导出与客户端证书不随仓库分发；公开构建使用 2D 回退，私有 3D 模块和私有凭据的配置方式见 Android README 与 [SECURITY.md](SECURITY.md)。
+
+完整端点清单与鉴权方式见 [`docs/ANDROID_API.md`](docs/ANDROID_API.md)。
+
+---
+
 ## iOS 端界面一览
 
 <table>
@@ -182,4 +190,4 @@
 - [x] Apple Watch 独立端 + 表盘复杂功能
 - [x] Apple TV 客厅展厅版（含展厅屏保与 iPhone 局域网一键配对，为后续 HomeView 铺路）
 - [ ] App 蓝牙数字钥匙与近场车控协议
-- [ ] Android 客户端版本
+- [x] Android 客户端版本（源码与文档见 [android/README.md](android/README.md) 和 [docs/ANDROID_API.md](docs/ANDROID_API.md)）

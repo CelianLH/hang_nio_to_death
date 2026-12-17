@@ -18,10 +18,8 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Remove
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,13 +39,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.shuto.happyvalley.niopowerswapassist.BuildConfig
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.LocalNioTokens
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassBox
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassDivider
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassIconButton
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.LocalGlassColors
 import com.shuto.happyvalley.niopowerswapassist.core.domain.ExternalNavigation
 import com.shuto.happyvalley.niopowerswapassist.core.domain.LatLon
 import java.util.Locale
 import kotlin.math.max
 
 object PlatformMapProvider : PlatformMapEngine {
-    override val engineName: String = "高德地图插件槽位 (GCJ-02)"
+    override val engineName: String = "高德轨迹预览 (GCJ-02)"
     override val isCommercialKeyConfigured: Boolean
         get() = BuildConfig.AMAP_API_KEY.isNotBlank()
 
@@ -126,7 +128,7 @@ object PlatformMapProvider : PlatformMapEngine {
 
                 Column(modifier = Modifier.align(Alignment.TopStart).padding(10.dp)) {
                     Text(
-                        text = if (isCommercialKeyConfigured) "高德 SDK 就绪 (GCJ-02)" else "GCJ-02 轨迹预览 · 可直达高德地图",
+                        text = "GCJ-02 轨迹预览（未接入高德 SDK）· 可直达高德地图",
                         style = MaterialTheme.typography.labelSmall,
                         color = tokens.textSecondary
                     )
@@ -139,14 +141,12 @@ object PlatformMapProvider : PlatformMapEngine {
                     }
                 }
 
-                Surface(
+                GlassBox(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = tokens.surface.copy(alpha = 0.94f),
-                    shadowElevation = 2.dp,
-                    border = if (tokens.cardBorderWidth > 0.dp) BorderStroke(1.dp, tokens.hairline) else null
+                    shape = RoundedCornerShape(16.dp),
+                    fill = LocalGlassColors.current.glassFillStrong
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
@@ -158,11 +158,11 @@ object PlatformMapProvider : PlatformMapEngine {
                             Icon(
                                 imageVector = Icons.Outlined.Add,
                                 contentDescription = "放大地图",
-                                tint = tokens.textPrimary,
+                                tint = LocalGlassColors.current.textPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
-                        HorizontalDivider(modifier = Modifier.width(22.dp), color = tokens.hairline)
+                        GlassDivider(modifier = Modifier.width(22.dp))
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -172,7 +172,7 @@ object PlatformMapProvider : PlatformMapEngine {
                             Icon(
                                 imageVector = Icons.Outlined.Remove,
                                 contentDescription = "缩小地图",
-                                tint = tokens.textPrimary,
+                                tint = LocalGlassColors.current.textPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
                         }
@@ -185,7 +185,9 @@ object PlatformMapProvider : PlatformMapEngine {
                         modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        SmallFloatingActionButton(
+                        GlassIconButton(
+                            icon = Icons.Outlined.Navigation,
+                            contentDescription = "高德地图导航",
                             onClick = {
                                 ExternalNavigation.openExternalMap(
                                     context = context,
@@ -195,21 +197,15 @@ object PlatformMapProvider : PlatformMapEngine {
                                     startNavigation = true
                                 )
                             },
-                            shape = CircleShape,
-                            containerColor = tokens.surface,
-                            contentColor = tokens.blue
-                        ) {
-                            Icon(Icons.Outlined.Navigation, contentDescription = "高德地图导航", modifier = Modifier.size(18.dp))
-                        }
+                            size = 40.dp
+                        )
                         if (onRecenterClick != null) {
-                            SmallFloatingActionButton(
+                            GlassIconButton(
+                                icon = Icons.Outlined.MyLocation,
+                                contentDescription = "归中",
                                 onClick = onRecenterClick,
-                                shape = CircleShape,
-                                containerColor = tokens.surface,
-                                contentColor = tokens.blue
-                            ) {
-                                Icon(Icons.Outlined.MyLocation, contentDescription = "归中", modifier = Modifier.size(18.dp))
-                            }
+                                size = 40.dp
+                            )
                         }
                     }
                 }

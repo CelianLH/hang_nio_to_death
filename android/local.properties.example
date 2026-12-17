@@ -1,0 +1,17 @@
+# Copy to local.properties. Never commit the real file.
+# Android SDK location (or use ANDROID_HOME).
+sdk.dir=/path/to/Android/Sdk
+
+# Optional private build-time configuration for the full direct/features build.
+NIO_APP_SECRET=replace-with-your-own-app-secret
+NIO_CLIENT_CERT_PASSWORD=replace-with-your-own-certificate-password
+NIO_E2EE_IDENTITY_ID=replace-with-your-own-e2ee-identity-id
+NIO_E2EE_IDENTITY_DIGEST=replace-with-your-own-e2ee-identity-digest
+NIO_E2EE_IDENTITY_KEY=replace-with-your-own-e2ee-identity-key
+
+# Optional release signing and AMap key.
+# RELEASE_KEYSTORE_PATH=/path/to/release.jks
+# RELEASE_STORE_PASSWORD=...
+# RELEASE_KEY_ALIAS=...
+# RELEASE_KEY_PASSWORD=...
+# AMAP_API_KEY=...

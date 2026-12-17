@@ -63,7 +63,9 @@ data class FeePeriodUi(
     fun contains(minuteOfDay: Int): Boolean {
         val start = startMinute ?: return false
         val end = endMinute ?: return false
-        return if (end > start) {
+        return if (end == start) {
+            true // A 00:00-00:00 period means all day.
+        } else if (end > start) {
             minuteOfDay in start until end
         } else {
             minuteOfDay >= start || minuteOfDay < end
@@ -77,6 +79,7 @@ data class StationSnapshotUi(
     val distanceKm: Double?,
     val capturedAt: String,
     val isScannable: Boolean,
+    val statusText: String?,
     val statusTags: List<String>,
     val notification: String?,
     val vehiclesAhead: Int?,
@@ -87,7 +90,9 @@ data class StationSnapshotUi(
     val currentFees: List<FeeItemUi>,
     val feePeriods: List<FeePeriodUi>,
     val feeNotices: List<String>,
-    val feeTimezone: String?
+    val feeTimezone: String?,
+    val latitude: Double? = null,
+    val longitude: Double? = null
 ) {
     fun currentPeriod(now: ZonedDateTime = ZonedDateTime.now(resolveZone())): FeePeriodUi? {
         val minute = now.hour * 60 + now.minute
@@ -96,9 +101,13 @@ data class StationSnapshotUi(
 
     fun nextPeriod(after: FeePeriodUi): FeePeriodUi? {
         if (feePeriods.size <= 1) return null
-        val idx = feePeriods.indexOfFirst { it.timePeriod == after.timePeriod }
-        if (idx < 0) return null
-        return feePeriods[(idx + 1) % feePeriods.size]
+        val afterStart = after.startMinute ?: return null
+        return feePeriods
+            .filter { it.startMinute != null }
+            .minByOrNull { period ->
+                val delta = ((period.startMinute!! - afterStart) % 1440 + 1440) % 1440
+                if (delta == 0) 1440 else delta
+            }
     }
 
     private fun resolveZone(): ZoneId = try {
@@ -211,6 +220,7 @@ object BatteryReadinessMapper {
             distanceKm = response.straightLineDistanceKm,
             capturedAt = response.capturedAt,
             isScannable = response.isScannable != false,
+            statusText = response.statusText?.takeIf { it.isNotBlank() },
             statusTags = response.statusTags.mapNotNull { it.text.takeIf(String::isNotBlank) },
             notification = response.notification?.takeIf { it.isNotBlank() },
             vehiclesAhead = response.queue?.vehiclesAhead,

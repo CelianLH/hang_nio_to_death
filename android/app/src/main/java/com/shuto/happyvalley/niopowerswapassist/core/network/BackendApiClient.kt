@@ -23,7 +23,8 @@ class BackendApiException(
 class BackendApiClient(
     private val configProvider: suspend () -> BackendConfig,
     private val readClient: OkHttpClient = defaultReadClient(),
-    private val writeClient: OkHttpClient = defaultWriteClient()
+    private val writeClient: OkHttpClient = defaultWriteClient(),
+    private val insecureClient: OkHttpClient = insecureClient()
 ) {
     /** Single-flight write lock so car control, swap orders, route send & check-in never overlap. */
     private val writeMutex = Mutex()
@@ -69,7 +70,7 @@ class BackendApiClient(
             .header("Authorization", "Bearer ${config.apiKey}")
             .get()
             .build()
-        readClient.newCall(request).execute().use { response ->
+        clientFor(config, write = false).newCall(request).execute().use { response ->
             if (response.code == 404) return@withContext null
             if (!response.isSuccessful) {
                 throw parseHttpError(response.code, response.body?.string().orEmpty())
@@ -217,7 +218,7 @@ class BackendApiClient(
         if (requiresAuth) {
             builder.header("Authorization", "Bearer ${config.apiKey}")
         }
-        readClient.newCall(builder.build()).execute().use { response ->
+        clientFor(config, write = false).newCall(builder.build()).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) throw parseHttpError(response.code, raw)
             BackendJson.decodeFromString<T>(raw)
@@ -242,13 +243,17 @@ class BackendApiClient(
         if (requiresControlKey) {
             builder.header("X-Vehicle-Control-Key", config.controlKey)
         }
-        val client = if (isWriteGuard) writeClient else readClient
-        client.newCall(builder.build()).execute().use { response ->
+        clientFor(config, write = isWriteGuard).newCall(builder.build()).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) throw parseHttpError(response.code, raw)
             BackendJson.decodeFromString<T>(raw)
         }
     }
+
+    private fun clientFor(config: BackendConfig, write: Boolean): OkHttpClient =
+        if (config.allowInsecureTls && config.baseUrl.startsWith("https", ignoreCase = true)) {
+            insecureClient
+        } else if (write) writeClient else readClient
 
     private suspend fun requireBaseUrlConfig(): BackendConfig {
         val config = configProvider()
@@ -286,7 +291,7 @@ class BackendApiClient(
     private fun parseHttpError(statusCode: Int, rawBody: String): BackendApiException {
         val decoded = runCatching { BackendJson.decodeFromString<ApiErrorResponse>(rawBody) }.getOrNull()
         val code = decoded?.error?.ifBlank { null } ?: "http_$statusCode"
-        val serverMsg = decoded?.message?.ifBlank { null } ?: decoded?.debugMsg?.ifBlank { null }
+        val serverMsg = decoded?.message?.ifBlank { null }
         val friendly = mapFriendlyError(statusCode, code, serverMsg)
         return BackendApiException(statusCode, code, friendly)
     }
@@ -299,6 +304,25 @@ class BackendApiClient(
             .readTimeout(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        fun insecureClient(): OkHttpClient {
+            val trustAll = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val context = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustAll), java.security.SecureRandom())
+            }
+            return OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .sslSocketFactory(context.socketFactory, trustAll)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
 
         fun defaultWriteClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -318,7 +342,15 @@ class BackendApiClient(
                 "nio_login_rejected" -> serverMessage ?: "验证码登录被上游拒绝，请检查验证码后重试"
                 "station_not_configured" -> "未指定或未配置换电站"
                 "trip_track_not_found" -> "该行程暂无轨迹采样数据"
-                else -> serverMessage ?: "请求失败（HTTP $statusCode）"
+                "invalid_api_key", "unauthorized" -> "API Key 无效或已过期，请在设置中重新填写"
+                else -> when (statusCode) {
+                    401 -> "认证失败（HTTP 401），请检查 API Key"
+                    403 -> "没有访问权限（HTTP 403），请检查车控 Key 或后端授权"
+                    404 -> serverMessage ?: "接口不存在（HTTP 404）"
+                    429 -> "请求过于频繁（HTTP 429），请稍后重试"
+                    in 500..599 -> serverMessage ?: "后端服务异常（HTTP $statusCode）"
+                    else -> serverMessage ?: "请求失败（HTTP $statusCode）"
+                }
             }
     }
 }

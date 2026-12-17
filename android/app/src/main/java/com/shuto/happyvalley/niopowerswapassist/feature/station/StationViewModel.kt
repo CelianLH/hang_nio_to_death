@@ -3,6 +3,8 @@ package com.shuto.happyvalley.niopowerswapassist.feature.station
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.shuto.happyvalley.niopowerswapassist.core.database.ManualStationEntity
+import com.shuto.happyvalley.niopowerswapassist.core.security.BackendMode
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatteryReadinessMapper
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatterySlotModel
 import com.shuto.happyvalley.niopowerswapassist.core.domain.BatterySlotStatus
@@ -33,18 +35,23 @@ data class StationUiState(
     val isUsingSelectedStation: Boolean = false,
     val preferredBatteryType: String = BatteryReadinessMapper.ALL_BATTERY_TYPES,
     val station: StationSnapshotUi? = null,
+    val vehicleLocation: LatLon? = null,
     val filterOptions: List<String> = BatteryReadinessMapper.defaultFilterOptions,
     val groupedBatteries: Map<String, List<BatterySlotModel>> = emptyMap(),
     val readyCount: Int = 0,
     val chargingCount: Int = 0,
     val occupiedCount: Int = 0,
     val savedStations: List<SwapStation> = emptyList(),
+    val manualStations: List<ManualStationEntity> = emptyList(),
+    val selectedManualStationId: String? = null,
+    val isManualStation: Boolean = false,
     val savedStationDistancesKm: Map<String, Double> = emptyMap(),
     val searchQuery: String = "",
     val searchResults: List<SwapStationSearchItem> = emptyList(),
     val searchSource: String? = null,
     val hasSearched: Boolean = false,
     val nearbyStations: List<NearbyStation> = emptyList(),
+    val nearbyEnergyEstimates: Map<String, StraightLineEnergyEstimate> = emptyMap(),
     val hasLoadedNearby: Boolean = false,
     val energyEstimate: StraightLineEnergyEstimate? = null,
     val isEstimatingEnergy: Boolean = false,
@@ -67,6 +74,7 @@ class StationViewModel(
         val searchSource: String? = null,
         val hasSearched: Boolean = false,
         val nearbyStations: List<NearbyStation> = emptyList(),
+        val nearbyEnergyEstimates: Map<String, StraightLineEnergyEstimate> = emptyMap(),
         val hasLoadedNearby: Boolean = false,
         val energyEstimate: StraightLineEnergyEstimate? = null,
         val isEstimatingEnergy: Boolean = false,
@@ -74,6 +82,7 @@ class StationViewModel(
         val isSearching: Boolean = false,
         val isLoadingNearby: Boolean = false,
         val isCreatingOrder: Boolean = false,
+        val manualStation: StationSnapshotUi? = null,
         val createdOrder: CreateSwapOrderOutcome? = null,
         val errorMessage: String? = null,
         val pickerErrorMessage: String? = null
@@ -89,6 +98,10 @@ class StationViewModel(
         repository.activeStation,
         repository.savedStations,
         repository.dashboard,
+        repository.manualStations,
+        repository.selectedManualStation,
+        repository.directConfig,
+        repository.configStore.backendModeFlow,
         localState
     ) { values ->
         val config = values[0] as BackendConfig
@@ -97,9 +110,16 @@ class StationViewModel(
         @Suppress("UNCHECKED_CAST")
         val saved = values[3] as List<SwapStation>
         val dash = values[4] as? VehicleDashboardUi
-        val local = values[5] as LocalState
+        val manualStations = values[5] as List<ManualStationEntity>
+        val selectedManual = values[6] as? ManualStationEntity
+        val direct = values[7] as? com.shuto.happyvalley.niopowerswapassist.core.security.NioDirectConfig
+        val mode = values[8] as BackendMode
+        val local = values[9] as LocalState
+        val directReady = direct?.isConfigured == true
+        val directRequired = mode != BackendMode.REMOTE
+        val effectiveStation = local.manualStation ?: station
 
-        val rawBatteries = station?.batteries.orEmpty()
+        val rawBatteries = effectiveStation?.batteries.orEmpty()
         val filterOptions = BatteryReadinessMapper.availableFilterOptions(
             batteries = rawBatteries,
             preferred = prefs.preferredBatteryType
@@ -138,11 +158,15 @@ class StationViewModel(
         }
 
         StationUiState(
-            isConfigured = config.isConfigured,
-            isControlConfigured = config.isControlConfigured,
+            isConfigured = if (directRequired) directReady else config.isConfigured,
+            isControlConfigured = if (directRequired) directReady else config.isControlConfigured,
             isUsingSelectedStation = prefs.selectedStationId.isNotBlank(),
             preferredBatteryType = prefs.preferredBatteryType,
-            station = station,
+            station = effectiveStation,
+            manualStations = manualStations,
+            selectedManualStationId = selectedManual?.id,
+            isManualStation = selectedManual != null,
+            vehicleLocation = vehiclePos,
             filterOptions = filterOptions,
             groupedBatteries = groupedOrdered,
             readyCount = visible.count { it.status == BatterySlotStatus.READY },
@@ -155,6 +179,7 @@ class StationViewModel(
             searchSource = local.searchSource,
             hasSearched = local.hasSearched,
             nearbyStations = local.nearbyStations,
+            nearbyEnergyEstimates = local.nearbyEnergyEstimates,
             hasLoadedNearby = local.hasLoadedNearby,
             energyEstimate = local.energyEstimate,
             isEstimatingEnergy = local.isEstimatingEnergy,
@@ -169,6 +194,10 @@ class StationViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), StationUiState())
 
     fun ensureLoaded() {
+        val selectedManual = repository.selectedManualStation.value
+        if (selectedManual != null && localState.value.manualStation == null) {
+            refreshManualStation(selectedManual.id)
+        }
         val now = System.currentTimeMillis()
         val stale = (now - lastStationRefreshMs) > 60_000L
         if (repository.activeStation.value == null || stale) {
@@ -179,7 +208,7 @@ class StationViewModel(
         }
         val local = localState.value
         val nearbyStale = (now - lastNearbyRefreshMs) > 300_000L
-        if ((local.nearbyStations.isEmpty() || nearbyStale) && !local.isLoadingNearby && repository.dashboard.value?.location != null) {
+        if ((local.nearbyStations.isEmpty() || nearbyStale) && !local.isLoadingNearby) {
             loadNearbyAroundVehicle()
         }
     }
@@ -189,12 +218,17 @@ class StationViewModel(
             runCatching { repository.loadSavedStations() }
         }
         val local = localState.value
-        if (local.nearbyStations.isEmpty() && !local.isLoadingNearby && repository.dashboard.value?.location != null) {
+        if (local.nearbyStations.isEmpty() && !local.isLoadingNearby) {
             loadNearbyAroundVehicle()
         }
     }
 
     fun refreshStation() {
+        val manual = repository.selectedManualStation.value
+        if (manual != null) {
+            refreshManualStation(manual.id)
+            return
+        }
         viewModelScope.launch {
             localState.update { it.copy(isLoading = true, errorMessage = null, energyEstimate = null) }
             runCatching { repository.refreshCurrentStation() }
@@ -208,9 +242,76 @@ class StationViewModel(
         }
     }
 
+    fun refreshManualStation(id: String) {
+        viewModelScope.launch {
+            localState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.fetchManualStation(id) }
+                .onSuccess { snapshot ->
+                    lastStationRefreshMs = System.currentTimeMillis()
+                    localState.update { it.copy(isLoading = false, manualStation = snapshot) }
+                }
+                .onFailure { err ->
+                    localState.update { it.copy(isLoading = false, errorMessage = err.message ?: "读取已保存换电站失败") }
+                }
+        }
+    }
+
+    fun selectManualStation(id: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            localState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.selectManualStation(id) }
+                .onSuccess { snapshot ->
+                    localState.update { it.copy(isLoading = false, manualStation = snapshot) }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    localState.update { it.copy(isLoading = false, errorMessage = err.message ?: "选择换电站失败") }
+                }
+        }
+    }
+
+    fun clearManualStation() {
+        viewModelScope.launch {
+            repository.clearManualStationSelection()
+            localState.update { it.copy(manualStation = null, energyEstimate = null) }
+            runCatching { repository.refreshCurrentStation() }
+        }
+    }
+
+    fun saveManualStation(name: String, curl: String, onSuccess: () -> Unit = {}) {
+        viewModelScope.launch {
+            localState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { repository.saveManualStation(name, curl) }
+                .onSuccess {
+                    localState.update { state ->
+                        state.copy(
+                            isLoading = false,
+                            manualStation = repository.activeStation.value ?: state.manualStation
+                        )
+                    }
+                    onSuccess()
+                }
+                .onFailure { err ->
+                    localState.update { it.copy(isLoading = false, errorMessage = err.message ?: "保存站点失败") }
+                }
+        }
+    }
+
+    fun deleteManualStation(id: String) {
+        viewModelScope.launch {
+            runCatching { repository.deleteManualStation(id) }
+            localState.update { it.copy(manualStation = null) }
+        }
+    }
+
+    fun renameManualStation(id: String, name: String) {
+        viewModelScope.launch { runCatching { repository.renameManualStation(id, name) } }
+    }
+
     fun switchToNearest() {
         viewModelScope.launch {
-            localState.update { it.copy(isLoading = true, errorMessage = null, pickerErrorMessage = null, energyEstimate = null) }
+            repository.clearManualStationSelection()
+            localState.update { it.copy(isLoading = true, errorMessage = null, pickerErrorMessage = null, energyEstimate = null, manualStation = null) }
             runCatching { repository.selectNearestStation() }
                 .onSuccess {
                     lastStationRefreshMs = System.currentTimeMillis()
@@ -225,11 +326,11 @@ class StationViewModel(
 
     fun selectStation(stationId: String) {
         viewModelScope.launch {
-            localState.update { it.copy(isLoading = true, errorMessage = null, pickerErrorMessage = null, energyEstimate = null) }
+            localState.update { it.copy(isLoading = true, errorMessage = null, pickerErrorMessage = null, energyEstimate = null, manualStation = null) }
             runCatching { repository.selectStationById(stationId) }
                 .onSuccess {
                     lastStationRefreshMs = System.currentTimeMillis()
-                    localState.update { it.copy(isLoading = false) }
+                    localState.update { it.copy(isLoading = false, manualStation = null) }
                     launch { runCatching { repository.loadSavedStations() } }
                 }
                 .onFailure { err ->
@@ -288,13 +389,13 @@ class StationViewModel(
     }
 
     fun loadNearbyAroundVehicle() {
-        val pos = repository.dashboard.value?.location
-        if (pos == null) {
-            localState.update { it.copy(pickerErrorMessage = "当前车辆暂无坐标，无法检索周边换电站") }
-            return
-        }
         viewModelScope.launch {
             localState.update { it.copy(isLoadingNearby = true, pickerErrorMessage = null) }
+            val pos = repository.currentVehicleLocation()
+            if (pos == null) {
+                localState.update { it.copy(isLoadingNearby = false, pickerErrorMessage = "当前车辆暂无坐标，无法检索周边换电站") }
+                return@launch
+            }
             runCatching { repository.loadNearbyStations(pos.latitude, pos.longitude) }
                 .onSuccess { res ->
                     lastNearbyRefreshMs = System.currentTimeMillis()
@@ -318,17 +419,45 @@ class StationViewModel(
         }
     }
 
+    fun estimateNearbyStation(station: NearbyStation) {
+        val vehicle = repository.dashboard.value?.location ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.estimateStraightLineEnergy(
+                    stationId = station.stationId,
+                    vehicleLat = vehicle.latitude,
+                    vehicleLon = vehicle.longitude,
+                    stationLat = station.latitude,
+                    stationLon = station.longitude
+                )
+            }.onSuccess { estimate ->
+                localState.update { it.copy(nearbyEnergyEstimates = it.nearbyEnergyEstimates + (station.stationId to estimate)) }
+            }
+        }
+    }
+
     fun estimateEnergyToCurrentStation() {
-        val stationId = repository.activeStation.value?.stationId ?: return
+        val active = repository.activeStation.value ?: return
+        val stationId = active.stationId
         val pos = repository.dashboard.value?.location
         if (pos == null) {
             localState.update { it.copy(errorMessage = "当前车辆暂无坐标，无法估算抵达电耗") }
             return
         }
+        val saved = repository.savedStations.value.firstOrNull { it.stationId == stationId }
+        val nearby = localState.value.nearbyStations.firstOrNull { it.stationId == stationId }
+        val stationLat = saved?.latitude ?: nearby?.latitude
+        val stationLon = saved?.longitude ?: nearby?.longitude
         viewModelScope.launch {
             localState.update { it.copy(isEstimatingEnergy = true, errorMessage = null) }
             runCatching {
-                repository.estimateStraightLineEnergy(stationId, pos.latitude, pos.longitude)
+                repository.estimateStraightLineEnergy(
+                    stationId = stationId,
+                    vehicleLat = pos.latitude,
+                    vehicleLon = pos.longitude,
+                    stationLat = stationLat,
+                    stationLon = stationLon
+                )
             }.onSuccess { est ->
                 localState.update { it.copy(isEstimatingEnergy = false, energyEstimate = est) }
             }.onFailure { err ->

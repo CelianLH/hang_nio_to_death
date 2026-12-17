@@ -6,7 +6,9 @@ import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlinx.serialization.Serializable
 
+@Serializable
 data class LatLon(val latitude: Double, val longitude: Double) {
     val isValid: Boolean
         get() = latitude.isFinite() && longitude.isFinite() &&

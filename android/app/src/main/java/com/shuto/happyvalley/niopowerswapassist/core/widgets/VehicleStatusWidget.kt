@@ -1,6 +1,8 @@
 package com.shuto.happyvalley.niopowerswapassist.core.widgets
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
@@ -32,6 +34,7 @@ import androidx.glance.layout.Box
 import androidx.glance.layout.Column
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxHeight
 import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
@@ -45,8 +48,8 @@ import androidx.glance.unit.ColorProvider
 import com.shuto.happyvalley.niopowerswapassist.MainActivity
 import com.shuto.happyvalley.niopowerswapassist.NioAssistApplication
 import com.shuto.happyvalley.niopowerswapassist.R
-import com.shuto.happyvalley.niopowerswapassist.core.designsystem.AppDesignStyle
 import com.shuto.happyvalley.niopowerswapassist.core.domain.VehicleDashboardUi
+import com.shuto.happyvalley.niopowerswapassist.core.domain.WheelTireInfo
 import kotlinx.coroutines.flow.first
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -132,14 +135,14 @@ class VehicleStatusWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as NioAssistApplication
         val repo = app.container.repository
-        if (repo.dashboard.value == null) {
+        if (repo.dashboard.value == null || repo.vehicleImageBytes.value == null) {
             runCatching { repo.loadCachedState() }
         }
         val dash = repo.dashboard.value
         val lastSyncAtMs = repo.lastSyncAtMs.value
+        val vehicleImage = decodeWidgetVehicleBitmap(repo.vehicleImageBytes.value)?.let { ImageProvider(it) }
         val prefs = runCatching { repo.configStore.preferencesFlow.first() }.getOrNull()
-        val isMaterial = prefs?.designStyle == AppDesignStyle.MATERIAL_YOU
-        val palette = WidgetLayoutSupport.palette(isMaterial)
+        val palette = WidgetLayoutSupport.palette(false)
 
         val (accentColor, accentBg) = when {
             dash == null -> palette.chipContent to palette.chipBg
@@ -151,12 +154,19 @@ class VehicleStatusWidget : GlanceAppWidget() {
         provideContent {
             GlanceTheme {
                 val size = LocalSize.current
-                val corner = if (isMaterial) 22.dp else 18.dp
+                val corner = 20.dp
                 when {
                     size.height < 90.dp -> VehicleStripContent(dash, palette, accentColor, accentBg, corner)
                     size.width < 105.dp -> VehicleNarrowVerticalContent(dash, palette, accentColor, corner)
                     size.width < 210.dp -> VehicleSquareContent(dash, lastSyncAtMs, palette, accentColor, corner)
-                    else -> VehicleWideContent(dash, lastSyncAtMs, palette, accentColor, corner)
+                    else -> VehicleWideContent(
+                        dash = dash,
+                        lastSyncAtMs = lastSyncAtMs,
+                        palette = palette,
+                        accentColor = accentColor,
+                        corner = corner,
+                        imageProvider = vehicleImage,
+                    )
                 }
             }
         }
@@ -388,7 +398,8 @@ private fun VehicleWideContent(
     lastSyncAtMs: Long?,
     palette: WidgetLayoutSupport.Palette,
     accentColor: ColorProvider,
-    corner: Dp
+    corner: Dp,
+    imageProvider: ImageProvider? = null,
 ) {
     val syncHm = WidgetTextFormatter.formatSyncHm(lastSyncAtMs)
     val badgeText = when {
@@ -447,7 +458,40 @@ private fun VehicleWideContent(
             WidgetLayoutSupport.CompactRefreshBadge(palette)
         }
 
-        Spacer(GlanceModifier.defaultWeight())
+        Spacer(GlanceModifier.height(4.dp))
+
+        if (dash != null) {
+            // Use the original middle gap for a small 2D car on the left and
+            // the fixed-priority tire card on the right. The original
+            // bottom row (SOC, range, cabin/outside temperature) remains.
+            Row(
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .defaultWeight(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (imageProvider != null) {
+                    Box(
+                        modifier = GlanceModifier
+                            .defaultWeight()
+                            .height(56.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            provider = imageProvider,
+                            contentDescription = "车辆2D图案",
+                            modifier = GlanceModifier.fillMaxSize()
+                        )
+                    }
+                } else {
+                    Spacer(GlanceModifier.defaultWeight())
+                }
+                WidgetTireCard(dash, palette, compact = false)
+            }
+            Spacer(GlanceModifier.height(4.dp))
+        } else {
+            Spacer(GlanceModifier.defaultWeight())
+        }
 
         if (dash == null) {
             Text(
@@ -470,10 +514,10 @@ private fun VehicleWideContent(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = GlanceModifier.width(98.dp)) {
+                Column(modifier = GlanceModifier.width(64.dp)) {
                     Text(
                         text = dash.socPercent?.let { "${it.roundToInt()}%" } ?: "--%",
-                        style = TextStyle(color = accentColor, fontSize = 28.sp, fontWeight = FontWeight.Bold),
+                        style = TextStyle(color = accentColor, fontSize = 24.sp, fontWeight = FontWeight.Bold),
                         maxLines = 1
                     )
                     Spacer(GlanceModifier.height(4.dp))
@@ -491,7 +535,7 @@ private fun VehicleWideContent(
                             .defaultWeight()
                             .background(palette.surfaceSecondary)
                             .cornerRadius(12.dp)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .padding(horizontal = 6.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = rangeStr,
@@ -510,7 +554,7 @@ private fun VehicleWideContent(
                             .defaultWeight()
                             .background(palette.surfaceSecondary)
                             .cornerRadius(12.dp)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                            .padding(horizontal = 6.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = envPrimary,
@@ -529,8 +573,140 @@ private fun VehicleWideContent(
     }
 }
 
+@Composable
+private fun WidgetTireCard(
+    dash: VehicleDashboardUi?,
+    palette: WidgetLayoutSupport.Palette,
+    compact: Boolean,
+    modifier: GlanceModifier = GlanceModifier,
+) {
+    val leftWidth = if (compact) 29.dp else 36.dp
+    val centerWidth = if (compact) 22.dp else 28.dp
+    val rightWidth = leftWidth
+    val cardHeight = if (compact) 38.dp else 56.dp
+    val iconWidth = if (compact) 22.dp else 28.dp
+    val iconHeight = if (compact) 19.dp else 24.dp
+    val labelSize = if (compact) 6.sp else 7.sp
+
+    Row(
+        modifier = modifier.height(cardHeight),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = GlanceModifier.width(leftWidth).height(cardHeight),
+            horizontalAlignment = Alignment.Horizontal.End
+        ) {
+            WidgetTireWheel(dash?.tireFrontLeft, palette, compact, Alignment.Horizontal.End)
+            Spacer(GlanceModifier.defaultWeight())
+            WidgetTireWheel(dash?.tireRearLeft, palette, compact, Alignment.Horizontal.End)
+        }
+        Spacer(GlanceModifier.width(4.dp))
+        Column(
+            modifier = GlanceModifier.width(centerWidth).height(cardHeight),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(GlanceModifier.defaultWeight())
+            Text(
+                text = "车头",
+                style = TextStyle(color = palette.secondaryText, fontSize = labelSize),
+                maxLines = 1
+            )
+            Image(
+                provider = ImageProvider(R.drawable.ic_widget_tire_layout),
+                contentDescription = "四轮位置",
+                modifier = GlanceModifier.width(iconWidth).height(iconHeight),
+                colorFilter = ColorFilter.tint(palette.secondaryText)
+            )
+            Text(
+                text = "车尾",
+                style = TextStyle(color = palette.secondaryText, fontSize = labelSize),
+                maxLines = 1
+            )
+            Spacer(GlanceModifier.defaultWeight())
+        }
+        Spacer(GlanceModifier.width(4.dp))
+        Column(
+            modifier = GlanceModifier.width(rightWidth).height(cardHeight),
+            horizontalAlignment = Alignment.Horizontal.Start
+        ) {
+            WidgetTireWheel(dash?.tireFrontRight, palette, compact, Alignment.Horizontal.Start)
+            Spacer(GlanceModifier.defaultWeight())
+            WidgetTireWheel(dash?.tireRearRight, palette, compact, Alignment.Horizontal.Start)
+        }
+    }
+}
+
+@Composable
+private fun WidgetTireWheel(
+    info: WheelTireInfo?,
+    palette: WidgetLayoutSupport.Palette,
+    compact: Boolean,
+    alignment: Alignment.Horizontal,
+) {
+    val pressureColor = when {
+        info?.pressureAlarm == true -> palette.dangerTint
+        info?.pressureBar == null -> palette.secondaryText
+        else -> palette.primaryText
+    }
+    val temperatureColor = when {
+        info?.temperatureAlarm == true -> palette.dangerTint
+        info?.temperatureC == null -> palette.secondaryText
+        else -> palette.secondaryText
+    }
+    Column(
+        horizontalAlignment = alignment
+    ) {
+        Text(
+            text = widgetTirePressureText(info),
+            style = TextStyle(
+                color = pressureColor,
+                fontSize = if (compact) 8.sp else 9.sp,
+                fontWeight = FontWeight.Medium
+            ),
+            maxLines = 1
+        )
+        Text(
+            text = widgetTireTemperatureText(info),
+            style = TextStyle(
+                color = temperatureColor,
+                fontSize = if (compact) 7.sp else 8.sp
+            ),
+            maxLines = 1
+        )
+    }
+}
+
+private fun widgetTirePressureText(info: WheelTireInfo?): String {
+    val pressure = info?.pressureBar?.takeIf { it != Float.MIN_VALUE && it.isFinite() }
+        ?: return "--"
+    return String.format(Locale.US, "%.1fbar", pressure.coerceAtLeast(0f))
+}
+
+private fun widgetTireTemperatureText(info: WheelTireInfo?): String {
+    val temperature = info?.temperatureC?.takeIf { it != Int.MIN_VALUE } ?: return "--"
+    return "${temperature.coerceIn(-50, 205)}℃"
+}
+
+private fun decodeWidgetVehicleBitmap(bytes: ByteArray?): Bitmap? {
+    if (bytes == null || bytes.isEmpty()) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while (bounds.outWidth / sample > 360 || bounds.outHeight / sample > 360) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    }.getOrNull()
+}
+
 private fun vehicleStatusText(dash: VehicleDashboardUi?): String {
-    if (dash == null) return "未配置后端"
+    if (dash == null) return "未配置"
     if (dash.isCharging) {
         return dash.chargingPowerKw?.let {
             String.format(Locale.US, "充电中 · %.1f kW", it)

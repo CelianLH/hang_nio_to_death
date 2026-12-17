@@ -24,7 +24,9 @@ class AppContainer(context: Context) {
             apiClient = apiClient,
             streamClient = streamClient,
             cacheDao = database.cachedPayloadDao(),
-            savedPoiDao = database.savedPoiDao()
+            savedPoiDao = database.savedPoiDao(),
+            manualStationDao = database.manualStationDao(),
+            vehicleSnapshotDao = database.vehicleSnapshotDao()
         )
     }
 }

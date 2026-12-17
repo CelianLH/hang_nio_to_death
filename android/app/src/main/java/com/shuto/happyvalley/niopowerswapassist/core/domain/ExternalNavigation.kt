@@ -4,7 +4,6 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import java.net.URLEncoder
 
 enum class CoordSystem {
@@ -75,7 +74,7 @@ object ExternalNavigation {
             }
         }
 
-        Toast.makeText(context, "未检测到可用的地图或导航应用", Toast.LENGTH_SHORT).show()
+        com.shuto.happyvalley.niopowerswapassist.core.designsystem.InAppToast.show("未检测到可用的地图或导航应用")
     }
 
     internal fun buildAmapUriString(gcj: LatLon, label: String, startNavigation: Boolean): String {

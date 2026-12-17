@@ -10,9 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -28,7 +26,11 @@ import com.shuto.happyvalley.niopowerswapassist.NioAssistApplication
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.LocalNioTokens
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioAssistTheme
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioCard
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassButton
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassButtonTone
 import com.shuto.happyvalley.niopowerswapassist.core.domain.VehicleControlAction
+import com.shuto.happyvalley.niopowerswapassist.feature.vehicle.ControlPinDialog
+import com.shuto.happyvalley.niopowerswapassist.core.security.BackendMode
 import com.shuto.happyvalley.niopowerswapassist.core.security.UserPreferences
 import kotlinx.coroutines.launch
 
@@ -50,15 +52,24 @@ class QuickControlActionActivity : ComponentActivity() {
 
         setContent {
             val prefs by repo.configStore.preferencesFlow.collectAsStateWithLifecycle(initialValue = UserPreferences())
-            NioAssistTheme(designStyle = prefs.designStyle, themeMode = prefs.themeMode) {
+            val directConfig by repo.directConfig.collectAsStateWithLifecycle()
+            val backendMode by repo.configStore.backendModeFlow.collectAsStateWithLifecycle(initialValue = BackendMode.REMOTE)
+            NioAssistTheme(themeMode = prefs.themeMode) {
                 val tokens = LocalNioTokens.current
                 val scope = rememberCoroutineScope()
                 var controlReady by remember { mutableStateOf(false) }
                 var isRunning by remember { mutableStateOf(false) }
                 var resultMsg by remember { mutableStateOf<String?>(null) }
+                var showPinDialog by remember { mutableStateOf(false) }
+                var pinValidating by remember { mutableStateOf(false) }
+                var pinError by remember { mutableStateOf<String?>(null) }
 
-                LaunchedEffect(Unit) {
-                    controlReady = repo.configStore.currentConfig().isControlConfigured
+                LaunchedEffect(backendMode, directConfig) {
+                    controlReady = if (backendMode == BackendMode.REMOTE) {
+                        runCatching { repo.configStore.currentConfig().isControlConfigured }.getOrDefault(false)
+                    } else {
+                        directConfig?.isConfigured == true
+                    }
                 }
 
                 NioCard(modifier = Modifier.padding(20.dp)) {
@@ -71,8 +82,8 @@ class QuickControlActionActivity : ComponentActivity() {
                     Text(
                         text = when {
                             resultMsg != null -> resultMsg.orEmpty()
-                            !controlReady -> "尚未配置车控 Key，请打开 App 在「设置」中完成配置。"
-                            else -> "即将向实车发送「${action.title}」指令。仅发送一次，不会自动重试。"
+                            !controlReady -> "尚未完成车控配置，请打开 App 在「设置」中完成连接。"
+                            else -> "即将发送「${action.title}」指令。"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = tokens.textSecondary
@@ -82,32 +93,94 @@ class QuickControlActionActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        OutlinedButton(
+                        GlassButton(
+                            text = if (resultMsg != null) "关闭" else "取消",
                             onClick = { finish() },
                             modifier = Modifier.weight(1f)
-                        ) { Text(if (resultMsg != null) "关闭" else "取消") }
+                        )
 
                         if (controlReady && resultMsg == null) {
-                            Button(
+                            GlassButton(
+                                text = if (isRunning) "发送中…" else "确认执行",
                                 enabled = !isRunning,
                                 onClick = {
-                                    isRunning = true
-                                    scope.launch {
-                                        runCatching { repo.executeVehicleAction(action) }
-                                            .onSuccess { out ->
-                                                isRunning = false
-                                                resultMsg = "指令已发送：${out.status}"
-                                            }
-                                            .onFailure { err ->
-                                                isRunning = false
-                                                resultMsg = err.message ?: "执行失败"
-                                            }
+                                    val needsPinPrompt = action.requiresPin &&
+                                        backendMode != BackendMode.REMOTE &&
+                                        directConfig?.controlPin.isNullOrBlank()
+                                    if (needsPinPrompt) {
+                                        showPinDialog = true
+                                        pinError = null
+                                    } else {
+                                        isRunning = true
+                                        scope.launch {
+                                            runCatching { repo.executeVehicleAction(action) }
+                                                .onSuccess { out ->
+                                                    isRunning = false
+                                                    resultMsg = "指令已发送"
+                                                }
+                                                .onFailure { err ->
+                                                    isRunning = false
+                                                    resultMsg = err.message ?: "执行失败"
+                                                }
+                                        }
                                     }
                                 },
-                                modifier = Modifier.weight(1f)
-                            ) { Text(if (isRunning) "发送中…" else "确认执行") }
+                                modifier = Modifier.weight(1f),
+                                tone = GlassButtonTone.Primary
+                            )
                         }
                     }
+                }
+
+                if (showPinDialog) {
+                    ControlPinDialog(
+                        validating = pinValidating,
+                        errorMessage = pinError,
+                        onDismiss = {
+                            if (!pinValidating) {
+                                showPinDialog = false
+                                pinError = null
+                            }
+                        },
+                        onConfirm = { pin ->
+                            if (!pinValidating) {
+                                pinValidating = true
+                                pinError = null
+                                scope.launch {
+                                    val validation = runCatching { repo.verifyControlPin(pin) }
+                                    if (validation.isFailure) {
+                                        pinValidating = false
+                                        pinError = validation.exceptionOrNull()?.message ?: "车控 PIN 校验失败"
+                                    } else if (validation.getOrNull() != true) {
+                                        pinValidating = false
+                                        pinError = "车控 PIN 不正确，请重新输入"
+                                    } else {
+                                        runCatching { repo.configStore.setDirectControlPin(pin) }
+                                            .onSuccess {
+                                                pinValidating = false
+                                                showPinDialog = false
+                                                isRunning = true
+                                                scope.launch {
+                                                    runCatching { repo.executeVehicleAction(action) }
+                                                        .onSuccess { out ->
+                                                            isRunning = false
+                                                            resultMsg = "指令已发送"
+                                                        }
+                                                        .onFailure { err ->
+                                                            isRunning = false
+                                                            resultMsg = err.message ?: "执行失败"
+                                                        }
+                                                }
+                                            }
+                                            .onFailure { err ->
+                                                pinValidating = false
+                                                pinError = err.message ?: "车控 PIN 保存失败"
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    )
                 }
             }
         }

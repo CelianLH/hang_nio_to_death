@@ -166,16 +166,17 @@ class LiveProgressNotifier(private val context: Context) {
             val progressStyle = NotificationCompat.ProgressStyle()
                 .setProgressSegments(segments)
                 .setProgress(pct)
-            builder
-                .setStyle(progressStyle)
-                .setRequestPromotedOngoing(true)
+            builder.setStyle(progressStyle)
+            if (manager.canPostPromotedNotifications()) {
+                builder.setRequestPromotedOngoing(true)
+            }
         } else {
             builder
                 .setProgress(100, plan.progressPercent.coerceIn(0, 100), false)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(plan.subtitle))
         }
 
-        manager.notify(NOTIFICATION_ID, builder.build())
+        runCatching { manager.notify(NOTIFICATION_ID, builder.build()) }
     }
 
     private fun ensureChannel(manager: NotificationManager) {

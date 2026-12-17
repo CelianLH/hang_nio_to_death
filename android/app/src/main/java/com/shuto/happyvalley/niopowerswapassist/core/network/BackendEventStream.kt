@@ -150,7 +150,7 @@ class BackendEventStreamClient(
 
     fun streamEvents(config: BackendConfig, lastEventId: String?): Flow<BackendServerEvent> = flow {
         val request = buildRequest(config, lastEventId)
-        val call = client.newCall(request)
+        val call = (if (config.allowInsecureTls) insecureClient else client).newCall(request)
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
             call.cancel()
         }
@@ -187,6 +187,24 @@ class BackendEventStreamClient(
     }.flowOn(Dispatchers.IO)
 
     companion object {
+        private val insecureClient: OkHttpClient by lazy {
+            val trustAll = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+                override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) = Unit
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val context = javax.net.ssl.SSLContext.getInstance("TLS").apply {
+                init(null, arrayOf(trustAll), java.security.SecureRandom())
+            }
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(false)
+                .sslSocketFactory(context.socketFactory, trustAll)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
+
         fun defaultStreamClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)

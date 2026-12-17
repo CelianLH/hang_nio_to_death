@@ -10,13 +10,13 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -32,12 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -45,6 +40,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,70 +61,54 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassBox
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.LocalGlassColors
+import com.kyant.capsule.ContinuousCapsule
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Unified container adapting automatically to [AppDesignStyle.CLASSIC] vs [AppDesignStyle.MATERIAL_YOU].
+ * Standard iOS-style card. Cards are deliberately *not* refractive: the iOS
+ * client uses opaque/near-opaque cards and reserves liquid glass for the
+ * floating navigation chrome and modal surfaces.
  */
 @Composable
 fun NioCard(
     modifier: Modifier = Modifier,
     backgroundColor: Color? = null,
     cornerRadius: Dp? = null,
-    contentPadding: PaddingValues = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+    contentPadding: PaddingValues = PaddingValues(20.dp),
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val tokens = LocalNioTokens.current
-    val resolvedBg = backgroundColor ?: tokens.surface
-    val resolvedRadius = cornerRadius ?: tokens.cardCornerRadius
-    val shape = RoundedCornerShape(resolvedRadius)
-    val border = if (tokens.cardBorderWidth > 0.dp && tokens.hairline != Color.Transparent) {
-        BorderStroke(tokens.cardBorderWidth, tokens.hairline)
-    } else null
-
-    val cardModifier = modifier.fillMaxWidth()
-
-    if (onClick == null) {
-        Surface(
-            modifier = cardModifier,
-            shape = shape,
-            color = resolvedBg,
-            border = border,
-            shadowElevation = tokens.cardElevation,
-            tonalElevation = if (tokens.designStyle == AppDesignStyle.MATERIAL_YOU) 2.dp else 0.dp
-        ) {
-            Column(modifier = Modifier.padding(contentPadding), content = content)
-        }
-        return
-    }
-
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(
-        targetValue = if (isPressed) 0.975f else 1f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
-        label = "cardScale"
-    )
-
-    Surface(
-        modifier = cardModifier
-            .scale(scale)
+    val colors = LocalGlassColors.current
+    val shape = com.kyant.capsule.ContinuousRoundedRectangle(cornerRadius ?: 24.dp)
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
             .clip(shape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick
-            ),
-        shape = shape,
-        color = resolvedBg,
-        border = border,
-        shadowElevation = tokens.cardElevation,
-        tonalElevation = if (tokens.designStyle == AppDesignStyle.MATERIAL_YOU) 2.dp else 0.dp
+            .background(colors.cardSurface, shape)
+            .then(
+                if (backgroundColor != null) {
+                    Modifier.background(backgroundColor, shape)
+                } else Modifier
+            )
+            .border(1.dp, colors.cardStroke, shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interaction,
+                        indication = null,
+                        role = androidx.compose.ui.semantics.Role.Button,
+                        onClick = onClick
+                    )
+                } else Modifier
+            )
+            .padding(contentPadding)
     ) {
-        Column(modifier = Modifier.padding(contentPadding), content = content)
+        Column(content = content)
     }
 }
 
@@ -138,7 +118,7 @@ fun NioSectionHeader(
     subtitle: String? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val tokens = LocalNioTokens.current
+    val colors = LocalGlassColors.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -147,14 +127,16 @@ fun NioSectionHeader(
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = tokens.textPrimary
+                color = colors.textPrimary,
+                fontSize = androidx.compose.ui.unit.TextUnit.Unspecified,
+                style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.textSecondary
+                    color = colors.textSecondary,
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall
                 )
             }
         }
@@ -174,25 +156,20 @@ fun NioStatusPill(
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    val tokens = LocalNioTokens.current
+    val colors = LocalGlassColors.current
     val bg by animateColorAsState(
-        targetValue = if (tokens.designStyle == AppDesignStyle.CLASSIC) {
-            tint.copy(alpha = if (tokens.isDark) 0.18f else 0.12f)
-        } else {
-            tint.copy(alpha = 0.16f)
-        },
+        targetValue = tint.copy(alpha = if (colors.isDark) 0.18f else 0.12f),
         label = "pillBg"
     )
-    val surfaceModifier = modifier.height(28.dp).let { base ->
-        if (onClick != null) base.clip(CircleShape).clickable(onClick = onClick) else base
+    val base = modifier.height(28.dp).let {
+        if (onClick != null) it.clip(ContinuousCapsule).clickable(onClick = onClick) else it
     }
-    Surface(
-        modifier = surfaceModifier,
-        shape = CircleShape,
-        color = bg,
-        border = if (tokens.designStyle == AppDesignStyle.CLASSIC) {
-            BorderStroke(1.dp, tint.copy(alpha = 0.25f))
-        } else null
+    GlassBox(
+        modifier = base,
+        shape = ContinuousCapsule,
+        fill = bg,
+        tint = tint.copy(alpha = 0.35f),
+        contentAlignment = Alignment.CenterStart
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp),
@@ -201,7 +178,8 @@ fun NioStatusPill(
         ) {
             if (pulsing) {
                 LivePulseDot(color = tint, isPulsing = true, size = 6.dp)
-            } else if (icon != null) {
+            }
+            if (icon != null) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
@@ -211,7 +189,8 @@ fun NioStatusPill(
             }
             Text(
                 text = text,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                style = androidx.compose.material3.MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = tint,
                 maxLines = 1,
                 softWrap = false,
@@ -248,7 +227,7 @@ fun NioMetricRow(
         }
         Text(
             text = label,
-            style = MaterialTheme.typography.bodyMedium,
+            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
             color = tokens.textSecondary,
             maxLines = 1,
             softWrap = false
@@ -256,7 +235,8 @@ fun NioMetricRow(
         Spacer(Modifier.width(12.dp))
         Text(
             text = value,
-            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
             color = valueColor,
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f)
@@ -271,6 +251,15 @@ fun LivePulseDot(
     size: Dp = 7.dp,
     isPulsing: Boolean = true
 ) {
+    if (!isPulsing) {
+        Box(
+            modifier = modifier.size(size),
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(Modifier.fillMaxSize()) { drawCircle(color = color) }
+        }
+        return
+    }
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseFractionState = infiniteTransition.animateFloat(
         initialValue = 0.55f,
@@ -312,9 +301,7 @@ fun LivePulseDot(
     }
 }
 
-/**
- * Clockwise progress ring sweeping from 12 o'clock (-90 deg), mirroring IconHoldProgressRing in Theme.swift.
- */
+/** Clockwise progress ring sweeping from 12 o'clock. */
 @Composable
 fun IconHoldProgressRing(
     progress: Float,
@@ -373,8 +360,9 @@ fun IconHoldProgressRing(
 }
 
 /**
- * Supports quick tap (confirm dialog) and press-and-hold direct execution (100ms grace + 850ms hold),
- * faithfully reproducing HoldToExecuteButton from NIOPowerSwapAssist/Theme.swift.
+ * Quick tap (confirm) and press-and-hold direct execution.
+ * Callback state is read through rememberUpdatedState so recomposition during a
+ * hold never restarts the gesture detector.
  */
 @Composable
 fun HoldToExecuteBox(
@@ -392,6 +380,8 @@ fun HoldToExecuteBox(
     var isPressed by remember { mutableStateOf(false) }
     var isHolding by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnLongPress by rememberUpdatedState(onLongPressComplete)
 
     val scale by animateFloatAsState(
         targetValue = if (isPressed && enabled) 0.94f else 1f,
@@ -402,7 +392,7 @@ fun HoldToExecuteBox(
     Box(
         modifier = modifier
             .scale(scale)
-            .pointerInput(enabled, holdEnabled, onTap, onLongPressComplete) {
+            .pointerInput(enabled, holdEnabled) {
                 if (!enabled) return@pointerInput
                 detectTapGestures(
                     onPress = {
@@ -425,7 +415,7 @@ fun HoldToExecuteBox(
                                     if (p >= 1f) {
                                         completed = true
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onLongPressComplete()
+                                        currentOnLongPress()
                                         delay(220)
                                         isHolding = false
                                         progress = 0f
@@ -443,7 +433,7 @@ fun HoldToExecuteBox(
                             isHolding = false
                             progress = 0f
                             if (released && !enteredHold) {
-                                onTap()
+                                currentOnTap()
                             }
                         }
                     }
@@ -451,38 +441,5 @@ fun HoldToExecuteBox(
             }
     ) {
         content(progress, isHolding)
-    }
-}
-
-@Composable
-fun StyleQuickTogglePill(
-    currentStyle: AppDesignStyle,
-    onToggle: () -> Unit
-) {
-    val tokens = LocalNioTokens.current
-    val label = if (currentStyle == AppDesignStyle.CLASSIC) "经典" else "Material"
-    Surface(
-        modifier = Modifier.clip(CircleShape).clickable(onClick = onToggle),
-        shape = CircleShape,
-        color = tokens.surfaceSecondary,
-        border = if (tokens.cardBorderWidth > 0.dp) BorderStroke(1.dp, tokens.hairline) else null
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Palette,
-                contentDescription = "切换界面风格",
-                tint = tokens.blue,
-                modifier = Modifier.size(15.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                color = tokens.textPrimary
-            )
-        }
     }
 }

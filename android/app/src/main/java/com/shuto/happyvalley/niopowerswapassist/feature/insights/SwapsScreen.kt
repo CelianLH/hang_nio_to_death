@@ -11,11 +11,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
@@ -28,11 +25,14 @@ import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioCard
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioMetricRow
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioSectionHeader
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.NioStatusPill
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassButton
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassDivider
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassPullToRefreshBox
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.LocalGlassColors
 import com.shuto.happyvalley.niopowerswapassist.core.network.SwapEvent
 import java.util.Locale
 import kotlin.math.abs
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SwapsListScreen(
     viewModel: InsightsViewModel,
@@ -40,12 +40,13 @@ fun SwapsListScreen(
 ) {
     val state = viewModel.uiState.collectAsStateWithLifecycle().value
     val tokens = LocalNioTokens.current
+    val colors = LocalGlassColors.current
 
     LaunchedEffect(Unit) {
         viewModel.loadSwaps()
     }
 
-    PullToRefreshBox(
+    GlassPullToRefreshBox(
         isRefreshing = state.isLoadingSwaps,
         onRefresh = viewModel::loadSwaps,
         modifier = Modifier.fillMaxSize()
@@ -55,6 +56,15 @@ fun SwapsListScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (!state.errorMessage.isNullOrBlank()) {
+                item(key = "error") {
+                    NioCard(backgroundColor = colors.red.copy(alpha = 0.14f)) {
+                        Text(state.errorMessage.orEmpty(), color = colors.red, style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(text = "重试", onClick = viewModel::loadSwaps)
+                    }
+                }
+            }
             if (state.activeOrders.isNotEmpty()) {
                 item {
                     Text("进行中换电订单", style = MaterialTheme.typography.titleSmall, color = tokens.amber)
@@ -68,6 +78,12 @@ fun SwapsListScreen(
                                 ord.queueNumber?.let { NioStatusPill("$it 号位", tokens.amber, pulsing = true) }
                             }
                         )
+                        Spacer(Modifier.height(8.dp))
+                        ord.vehiclesAhead?.let { NioMetricRow("前方排队", "$it 辆", tokens.amber) }
+                        ord.estimatedWaitMinutes?.let { NioMetricRow("预计等待", "$it 分钟") }
+                        ord.queueStatusText?.takeIf { it.isNotBlank() }?.let {
+                            Text(it, color = colors.textSecondary, style = MaterialTheme.typography.bodySmall)
+                        }
                     }
                 }
             }
@@ -82,7 +98,7 @@ fun SwapsListScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            text = "近 30 天如未换电，或后端尚未配置历史订单同步（SERVICE_ORDER_URL）时列表为空；后续产生换电后会自动记录。",
+                            text = "近 30 天暂无换电记录，后续产生换电后会自动记录。",
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.textSecondary
                         )
@@ -142,6 +158,7 @@ fun SwapDetailScreen(
 ) {
     val state = viewModel.uiState.collectAsStateWithLifecycle().value
     val tokens = LocalNioTokens.current
+    val colors = LocalGlassColors.current
 
     LaunchedEffect(swapId) {
         viewModel.loadSwapDetail(swapId)
@@ -154,10 +171,19 @@ fun SwapDetailScreen(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (!state.errorMessage.isNullOrBlank()) {
+            item {
+                NioCard(backgroundColor = colors.red.copy(alpha = 0.14f)) {
+                    Text(state.errorMessage.orEmpty(), color = colors.red, style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(8.dp))
+                    GlassButton(text = "重试", onClick = { viewModel.loadSwapDetail(swapId) })
+                }
+            }
+        }
         if (ev == null) {
             item {
                 NioCard {
-                    Text(if (state.isLoadingSwaps) "读取账单明细…" else "未找到换电记录", color = tokens.textSecondary)
+                    Text(if (state.isLoadingSwapDetail) "读取账单明细…" else "未找到换电记录", color = tokens.textSecondary)
                 }
             }
             return@LazyColumn
@@ -220,7 +246,7 @@ fun SwapDetailScreen(
                     NioMetricRow(item.name, formatMoney(item.amount, ev.priceCurrency, null))
                 }
                 if (ev.priceAmount != null) {
-                    HorizontalDivider(color = tokens.hairline, modifier = Modifier.padding(vertical = 6.dp))
+                    GlassDivider(Modifier.padding(vertical = 6.dp))
                     NioMetricRow("实付合计", formatMoney(ev.priceAmount, ev.priceCurrency, null), tokens.amber)
                 }
             }
@@ -230,12 +256,35 @@ fun SwapDetailScreen(
             NioCard {
                 NioSectionHeader(title = "数据可信度与来源")
                 Spacer(Modifier.height(6.dp))
-                NioMetricRow("可信度", ev.confidence)
-                NioMetricRow("电池匹配来源", ev.batterySource)
-                NioMetricRow("电量来源", ev.energySource)
+                NioMetricRow("可信度", readableConfidence(ev.confidence))
+                NioMetricRow("电池匹配来源", readableBatterySource(ev.batterySource))
+                NioMetricRow("电量来源", readableEnergySource(ev.energySource))
             }
         }
     }
+}
+
+private fun readableConfidence(raw: String): String = when (raw.lowercase()) {
+    "exact", "confirmed", "high" -> "精确 / 已确认"
+    "estimated", "medium" -> "估算"
+    "inferred", "low" -> "推断"
+    "unknown", "" -> "未知"
+    else -> raw
+}
+
+private fun readableBatterySource(raw: String): String = when (raw.lowercase()) {
+    "bss", "station" -> "换电站回传"
+    "vehicle" -> "车辆回传"
+    "inferred", "estimate" -> "推断匹配"
+    "unknown", "" -> "未知"
+    else -> raw
+}
+
+private fun readableEnergySource(raw: String): String = when (raw.lowercase()) {
+    "exact", "bss" -> "换电站精确电量"
+    "estimated", "inferred" -> "容量 × SOC 估算"
+    "unknown", "" -> "未知"
+    else -> raw
 }
 
 @Composable

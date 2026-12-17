@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,11 +23,8 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Remove
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SmallFloatingActionButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -44,6 +42,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.shuto.happyvalley.niopowerswapassist.core.designsystem.LocalNioTokens
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassBox
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassDivider
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.GlassIconButton
+import com.shuto.happyvalley.niopowerswapassist.core.designsystem.glass.LocalGlassColors
 import com.shuto.happyvalley.niopowerswapassist.core.domain.ExternalNavigation
 import com.shuto.happyvalley.niopowerswapassist.core.domain.LatLon
 import org.maplibre.android.MapLibre
@@ -222,6 +224,14 @@ object PlatformMapProvider : PlatformMapEngine {
                 }
             )
 
+            if (LocalGlassColors.current.isDark) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.18f))
+                )
+            }
+
             // Attribution pill & interactive action buttons (focusCoord keeps raw GCJ-02 for domestic navigation)
             val focusCoord = center ?: pins.firstOrNull()?.position ?: polylines.firstOrNull()?.points?.firstOrNull()
             Row(
@@ -232,7 +242,9 @@ object PlatformMapProvider : PlatformMapEngine {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (focusCoord != null) {
-                    SmallFloatingActionButton(
+                    GlassIconButton(
+                        icon = Icons.Outlined.Navigation,
+                        contentDescription = "外部地图打开",
                         onClick = {
                             ExternalNavigation.openExternalMap(
                                 context = context,
@@ -241,34 +253,26 @@ object PlatformMapProvider : PlatformMapEngine {
                                 label = pins.firstOrNull()?.title ?: "车辆位置"
                             )
                         },
-                        shape = CircleShape,
-                        containerColor = tokens.surface,
-                        contentColor = tokens.blue
-                    ) {
-                        Icon(Icons.Outlined.Navigation, contentDescription = "外部地图打开", modifier = Modifier.size(18.dp))
-                    }
-                    SmallFloatingActionButton(
+                        size = 40.dp
+                    )
+                    GlassIconButton(
+                        icon = Icons.Outlined.MyLocation,
+                        contentDescription = "归中地图",
                         onClick = {
                             mapInstance?.let { fitCamera(it, latestData) }
                             onRecenterClick?.invoke()
                         },
-                        shape = CircleShape,
-                        containerColor = tokens.surface,
-                        contentColor = tokens.blue
-                    ) {
-                        Icon(Icons.Outlined.MyLocation, contentDescription = "归中地图", modifier = Modifier.size(18.dp))
-                    }
+                        size = 40.dp
+                    )
                 }
             }
 
-            Surface(
+            GlassBox(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(10.dp),
-                shape = RoundedCornerShape(12.dp),
-                color = tokens.surface.copy(alpha = 0.94f),
-                shadowElevation = 2.dp,
-                border = if (tokens.cardBorderWidth > 0.dp) BorderStroke(1.dp, tokens.hairline) else null
+                shape = RoundedCornerShape(16.dp),
+                fill = LocalGlassColors.current.glassFillStrong
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
@@ -280,11 +284,11 @@ object PlatformMapProvider : PlatformMapEngine {
                         Icon(
                             imageVector = Icons.Outlined.Add,
                             contentDescription = "放大地图",
-                            tint = tokens.textPrimary,
+                            tint = LocalGlassColors.current.textPrimary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                    HorizontalDivider(modifier = Modifier.width(22.dp), color = tokens.hairline)
+                    GlassDivider(modifier = Modifier.width(22.dp))
                     Box(
                         modifier = Modifier
                             .size(36.dp)
@@ -294,24 +298,24 @@ object PlatformMapProvider : PlatformMapEngine {
                         Icon(
                             imageVector = Icons.Outlined.Remove,
                             contentDescription = "缩小地图",
-                            tint = tokens.textPrimary,
+                            tint = LocalGlassColors.current.textPrimary,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                 }
             }
 
-            Surface(
+            GlassBox(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(8.dp),
-                color = tokens.surface.copy(alpha = 0.85f),
-                shape = MaterialTheme.shapes.extraSmall
+                shape = RoundedCornerShape(10.dp),
+                fill = LocalGlassColors.current.glassFill
             ) {
                 Text(
                     text = "高德地图",
                     style = MaterialTheme.typography.labelSmall,
-                    color = tokens.textSecondary,
+                    color = LocalGlassColors.current.textSecondary,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
             }
