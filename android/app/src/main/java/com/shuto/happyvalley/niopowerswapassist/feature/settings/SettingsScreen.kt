@@ -146,33 +146,16 @@ fun SettingsScreen(
         }
 
         item(key = "hero") {
-            NioCard(contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp)) {
-                Text(
-                    text = when (state.backendMode) {
-                        BackendMode.EMBEDDED -> if (state.directConfigured) "NIO 账号已登录" else "登录 NIO 账号"
-                        BackendMode.MANUAL -> "手动凭据"
-                        BackendMode.REMOTE -> when {
-                            state.serviceStatus != null -> "服务已就绪"
-                            configured -> "服务待验证"
-                            else -> "连接自托管服务"
-                        }
-                    },
-                    color = colors.textPrimary,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.4).sp
+            NioCard(contentPadding = androidx.compose.foundation.layout.PaddingValues(18.dp)) {
+                NioSectionHeader(
+                    title = "连接状态",
+                    subtitle = when (state.backendMode) {
+                        BackendMode.EMBEDDED -> "本机 NIO 账号"
+                        BackendMode.MANUAL -> "本机手动凭据"
+                        BackendMode.REMOTE -> "自托管服务"
+                    }
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = when (state.backendMode) {
-                        BackendMode.EMBEDDED -> "登录后即可读取车辆状态和执行车控，登录信息加密保存在本机。"
-                        BackendMode.MANUAL -> "使用已保存的 NIO 访问凭据读取车辆状态。"
-                        BackendMode.REMOTE -> "由你部署的服务同步车辆数据；本机只保存连接密钥。"
-                    },
-                    color = colors.textSecondary,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(10.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
