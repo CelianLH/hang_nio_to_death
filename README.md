@@ -25,6 +25,8 @@ Android 原生客户端位于 [`android/`](android/README.md)，使用 Jetpack C
 
 完整端点清单与鉴权方式见 [`docs/ANDROID_API.md`](docs/ANDROID_API.md)。
 
+公开仓库不包含官方 Unity 导出、客户端证书或账号凭据。需要启用 3D、直连登录/车控或远程实况时，请按 [`PRIVATE_SETUP.md`](PRIVATE_SETUP.md) 在本地放置私有文件；不要提交到本仓库。
+
 ---
 
 ## iOS 端界面一览
