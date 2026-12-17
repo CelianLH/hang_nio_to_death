@@ -1,18 +1,40 @@
-*.iml
+# Android / Kotlin
 .gradle/
-local.properties
+.kotlin/
 .idea/
-.DS_Store
+*.iml
+local.properties
 build/
+app/build/
+app/release/
 captures/
 .externalNativeBuild/
 .cxx/
 *.apk
 *.aab
-*.keystore
-*.jks
-app/release/
 
-# Local-only private assets
+# Local secrets / private credentials
+*.p12
+*.pfx
+*.pem
+*.key
+*.jks
+*.keystore
+.env
+.env.*
 app/src/main/assets/client.p12
-local.properties
+
+# Local generated / private artifacts
+artifacts/
+*.log
+.DS_Store
+
+# Unity generated caches and private runtime export
+unity-model/Library/
+unity-model/Logs/
+unity-model/UserSettings/
+unity-model/Temp/
+unity-model/Obj/
+unity-model/Builds/
+*.csproj
+*.sln
